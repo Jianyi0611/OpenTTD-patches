@@ -4098,6 +4098,81 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reversing a stuck app
 	CHECK(GetTunnelBridgeEntranceSignalState(entrance) == SignalState::Red);
 }
 
+TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through consecutive unsignalled crossings in one request", "[portal-chain]")
+{
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	AutoRestoreBackup<UndergroundReservations> reservations(_underground_reservations, UndergroundReservations{});
+	AutoRestoreBackup<BuriedTrackMap> rails(_buried_tracks, BuriedTrackMap{});
+	AutoRestoreBackup portals(_unfinished_portals, std::map<TileIndex, uint32_t>{});
+	AutoRestoreBackup rail_label(const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL);
+	const auto label = FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL);
+	auto at = [](uint x) { return TileXY(x, 24); };
+	auto crossing = [&](uint start) {
+		for (uint x : {start, start + 4}) {
+			SetTileType(at(x), TileType::Object);
+			SetTileOwner(at(x), _current_company);
+			_unfinished_portals.emplace(at(x), label);
+		}
+		for (uint x = start + 1; x <= start + 4; ++x) {
+			SetTileHeight(at(x), 1);
+			SetTileHeight(TileXY(x, 25), 1);
+		}
+		for (uint x = start + 1; x < start + 4; ++x) {
+			_buried_tracks.emplace(std::pair{0, at(x)}, BuriedTrack{at(x), 0, label, TRACK_BIT_X, _current_company.base()});
+		}
+	};
+	Place(slow, 11, 24);
+	slow->cur_speed = 0;
+	slow->tcache.cached_tflags |= TCF_RL_BRAKING;
+	for (uint x = 11; x <= 56; ++x) MakeRailNormal(at(x), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	REQUIRE(TryReserveRailTrack(at(11), TRACK_X));
+	const uint count = GENERATE(0U, 2U, 5U);
+	std::vector<uint> entrances;
+	for (uint i = 0; i < count; ++i) entrances.push_back(14 + 7 * i);
+	const bool blocked = GENERATE(false, true);
+	for (uint start : entrances) {
+		crossing(start);
+		REQUIRE(CanUseUndergroundEntrance(slow, at(start)));
+		REQUIRE(FindUndergroundConnections(at(start)).exits.contains(at(start + 4)));
+	}
+	constexpr uint signal = 50;
+	SB(_m[at(signal)].m5, 6, 2, to_underlying(RailTileType::Signals));
+	SetPresentSignals(at(signal), SignalAlongTrackdir(TRACKDIR_X_SW));
+	SetSignalType(at(signal), TRACK_X, SignalType::Path);
+	Station *target = Station::Create(at(signal + 5));
+	target->owner = _current_company;
+	target->facilities = {StationFacility::Train};
+	target->train_station = TileArea(target->xy, 1, 1);
+	target->rect.BeforeAddTile(target->xy, StationRect::ADD_FORCE);
+	MakeRailStation(target->xy, _current_company, target->index, Axis::X, 0, RAILTYPE_RAIL);
+	slow->current_order.MakeGoToStation(target->index);
+	slow->dest_tile = target->xy;
+	if (blocked) REQUIRE(TryReserveRailTrack(at(signal - 3), TRACK_X));
+	PBSTileInfo end;
+	bool found = false;
+	YapfTrainChooseTrack(slow, at(12), DiagDirection::SW, TRACK_BIT_X, found, true, &end, nullptr);
+	CAPTURE(entrances.size(), blocked, found, TileX(end.tile));
+	CHECK(end.okay == !blocked);
+	if (!blocked) CHECK(end.tile == at(signal - 1));
+	CHECK(HasReservedTracks(at(11), TRACK_BIT_X));
+	CHECK(HasReservedTracks(at(signal - 3), TRACK_BIT_X));
+	for (uint x = 12; x < signal; ++x) {
+		if (x != signal - 3 && IsPlainRailTile(at(x)) && GetTileZ(at(x)) == 0) {
+			CAPTURE(x);
+			CHECK(HasReservedTracks(at(x), TRACK_BIT_X) == !blocked);
+		}
+	}
+	CHECK_FALSE(HasReservedTracks(at(signal), TRACK_BIT_X));
+	if (!entrances.empty() && !blocked) {
+		REQUIRE(_underground_reservations.Claims().contains(slow->index));
+		const auto &claim = _underground_reservations.Claims().at(slow->index);
+		for (uint start : entrances) CHECK(claim.HasJoinedExit(at(start + 4)));
+		CHECK(claim.end == 5 * entrances.size());
+	} else {
+		CHECK_FALSE(_underground_reservations.Claims().contains(slow->index));
+	}
+}
+
 TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reversing before joined portals releases the surface continuation", "[portal-reverse]")
 {
 	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});

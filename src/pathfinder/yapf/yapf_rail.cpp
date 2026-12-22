@@ -391,11 +391,15 @@ public:
 		std::optional<TraceRestrictSlotReservation> buried_slots;
 		size_t acquired = 0;
 		bool appended = false;
-		TileIndex joined_exit = INVALID_TILE;
-		TileIndex required_outlet = INVALID_TILE;
-		TileIndex required_surface = INVALID_TILE;
-		TrackdirBits required_directions = TRACKDIR_BIT_NONE;
-		bool reserved_required_surface = false;
+		struct Outlet {
+			TileIndex exit;
+			TileIndex surface;
+			TrackdirBits directions;
+			bool reserved = false;
+		};
+		std::vector<Outlet> outlets;
+		bool require_safe_end = false;
+		std::vector<size_t> admissions;
 		TileIndex outlet_stop = INVALID_TILE;
 		Trackdir outlet_td = INVALID_TRACKDIR;
 		bool extend_from_own_track = false;
@@ -414,27 +418,28 @@ public:
 				target->trackdir = this->res_dest_td;
 			}
 		};
-		Node *first_underground = nullptr;
-		Node *second_underground = nullptr;
+		/* YAPF stores edges backwards. Acquire every crossing in travel
+		 * order, retaining a single rollback boundary for the whole path. */
+		std::vector<Node *> crossings;
 		for (Node *node = this->res_dest_node; node != nullptr; node = node->parent) {
-			if (node->underground_entrance == INVALID_TILE) continue;
-			second_underground = first_underground;
-			first_underground = node;
+			if (node->underground_entrance != INVALID_TILE) crossings.push_back(node);
 		}
-		if (first_underground != nullptr) {
-			Node *node = first_underground;
+		for (auto it = crossings.rbegin(); it != crossings.rend(); ++it) {
+			Node *node = *it;
+			const bool first = it == crossings.rbegin();
+			TileIndex required_outlet = INVALID_TILE;
 			const auto claim = _underground_reservations.Claims().find(train->index);
 			const bool at_entry = train->lookahead && IsValidTrackdir(train->lookahead->reservation_end_trackdir) &&
 					train->lookahead->reservation_end_tile == origin &&
 					GetUndergroundApproach(origin, train->lookahead->reservation_end_trackdir) == node->underground_entrance;
 			const bool fully_booked = claim != _underground_reservations.Claims().end() &&
 					claim->second.end == claim->second.route.size() && IsBuriedPortalExit(claim->second.route.back());
-			const bool following = fully_booked && at_entry && std::none_of(
+			const bool following = fully_booked && (!first || at_entry) && std::none_of(
 					claim->second.route.begin() + claim->second.first, claim->second.route.end(),
 					[&](const auto &step) { return step.tile == node->underground_entrance && IsBuriedPortal(step) && !IsBuriedPortalExit(step); });
-			const bool same_exit = fully_booked && at_entry && claim->second.route.back().tile == node->underground_exit;
+			const bool same_exit = first && fully_booked && at_entry && claim->second.route.back().tile == node->underground_exit;
 			if (claim != _underground_reservations.Claims().end() && !following && !same_exit) {
-				set_reservation_end(node->parent);
+				return false;
 			} else {
 				std::vector<UndergroundRouteStep> route;
 				const auto *parent = node->parent;
@@ -450,16 +455,17 @@ public:
 							[](const auto &a, const auto &b) { return a.tile == b.tile && a.direction == b.direction &&
 									a.entry_level == b.entry_level && a.exit_level == b.exit_level; })) return false;
 				} else {
-					buried_slots.emplace(train->index);
+					if (!buried_slots) buried_slots.emplace(train->index);
 					const bool reserved = following ? _underground_reservations.TryReserveFollowingPortal(train->index, route, &required_outlet) :
 							_underground_reservations.TryReserve(train->index, route, &required_outlet);
 					if (!reserved) {
 						if (selected_route) RecordBlockedDetectorApproach(train, route);
 						return false;
 					}
-					appended = following;
+					if (acquired == 0) appended = following;
+					admissions.push_back(acquired);
+					acquired += route.size();
 				}
-				if (!same_exit) acquired = route.size();
 				const auto &booked = _underground_reservations.Claims().at(train->index);
 				if (booked.end < booked.route.size()) {
 					set_reservation_end(node->parent);
@@ -467,26 +473,26 @@ public:
 					 * surface origin is already reserved up to the portal. */
 					extend_from_own_track = acquired != 0 && this->res_dest_node->parent == nullptr &&
 							this->res_dest_tile == origin && GetUndergroundApproach(origin, this->res_dest_td) == route.front().tile;
-				} else if (required_outlet != INVALID_TILE) {
-					/* An advanced outlet cannot end the request at the mouth.
-					 * Require the first actual surface track from this exact exit. */
-					CFollowTrackRail follower(train);
-					if (unsafe_pos || !follower.FollowFromUndergroundExit(required_outlet, TrackdirToExitdir(route.back().direction))) return false;
-					required_surface = follower.new_tile;
-					required_directions = follower.new_td_bits;
-					joined_exit = required_outlet;
-					if (second_underground != nullptr) set_reservation_end(second_underground->parent);
-				} else if (!unsafe_pos && IsSafeWaitingPosition(train, route.back().tile, route.back().direction, false, !TrackFollower::Allow90degTurns())) {
-					/* The first surface signal can be the siding exit. Keep the
-					 * buried prefix, stopping before that signal and evaluating
-					 * its normal reservation-end restrictions at the outlet. */
+					break;
+				}
+				if (required_outlet == INVALID_TILE && !unsafe_pos &&
+						IsSafeWaitingPosition(train, route.back().tile, route.back().direction, false, !TrackFollower::Allow90degTurns())) {
+					/* A real surface signal can protect the exit itself. */
 					outlet_stop = route.back().tile;
 					outlet_td = route.back().direction;
 					set_reservation_end(node->parent);
-				} else {
-					if (!unsafe_pos) joined_exit = node->underground_exit;
-					if (second_underground != nullptr) set_reservation_end(second_underground->parent);
+					break;
 				}
+				if (unsafe_pos) {
+					if (required_outlet != INVALID_TILE || crossings.size() > 1) return false;
+					break;
+				}
+				/* Do not mark an exit as connected until this very transaction
+				 * has reserved its directed surface continuation. */
+				require_safe_end |= required_outlet != INVALID_TILE;
+				CFollowTrackRail follower(train);
+				if (!follower.FollowFromUndergroundExit(route.back().tile, TrackdirToExitdir(route.back().direction))) return false;
+				outlets.push_back({route.back().tile, follower.new_tile, follower.new_td_bits});
 			}
 		}
 		if (acquired == 0 && !_underground_reservations.Claims().contains(train->index)) {
@@ -494,10 +500,11 @@ public:
 			if (!route.empty()) {
 				if (!buried_slots) buried_slots.emplace(train->index);
 				if (!_underground_reservations.TryReserve(train->index, route)) return false;
+				admissions.push_back(0);
 				acquired = route.size();
 			}
 		}
-		if (required_outlet != INVALID_TILE &&
+		if (require_safe_end &&
 				!IsSafeWaitingPosition(train, this->res_dest_tile, this->res_dest_td, true, !TrackFollower::Allow90degTurns())) return false;
 		/* Don't bother if the target is reserved. */
 		PBSWaitingPositionRestrictedSignalState restricted_signal_state;
@@ -551,8 +558,11 @@ public:
 				}
 
 				const bool keep_reserving = this->ReserveSingleTrack(tile, td);
-				if (this->res_fail_tile == INVALID_TILE && tile == required_surface &&
-						HasBit(required_directions, td)) reserved_required_surface = true;
+				if (this->res_fail_tile == INVALID_TILE && !outlets.empty()) {
+					for (auto &outlet : outlets) {
+						if (tile == outlet.surface && HasBit(outlet.directions, td)) outlet.reserved = true;
+					}
+				}
 				return keep_reserving;
 			});
 			if (!unsafe_pos && this->res_fail_tile != INVALID_TILE) {
@@ -577,7 +587,7 @@ public:
 			if (temporary_slot_state.IsActive()) temporary_slot_state.PopFromChangeStackRevertTemporaryChanges(Yapf().GetVehicle()->index);
 		};
 
-		if (required_outlet != INVALID_TILE && !reserved_required_surface) {
+		if (std::ranges::any_of(outlets, [](const Outlet &outlet) { return !outlet.reserved; })) {
 			undo_reservation();
 			return false;
 		}
@@ -623,10 +633,10 @@ public:
 
 		restricted_signal_state.TraceRestrictExecuteResEndSlot(Yapf().GetVehicle());
 
-		if (joined_exit != INVALID_TILE) _underground_reservations.SetJoinedExit(train->index, joined_exit);
+		for (const auto &outlet : outlets) _underground_reservations.SetJoinedExit(train->index, outlet.exit);
 		if (acquired != 0) {
 			const auto &route = _underground_reservations.Claims().at(train->index).route;
-			AnnounceBuriedPortalReservation(train, route[route.size() - acquired]);
+			for (size_t offset : admissions) AnnounceBuriedPortalReservation(train, route[route.size() - acquired + offset]);
 		}
 		if (buried_slots) buried_slots->Commit(train);
 		committed = true;

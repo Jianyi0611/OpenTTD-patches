@@ -2394,7 +2394,14 @@ static bool TryReserveBuriedEntry(Train *train, TileIndex tile, Trackdir td, boo
 			}
 			if (needed == 0) {
 				if (train->lookahead == nullptr || !IsBuriedPortalExit(route.back()) || (!HasBuriedRailStationOrder(train) && !train->current_order.IsType(OT_GOTO_DEPOT))) return false;
-				if (!from_previous_outlet && HasReservationBrakingRoom(train, ReservationRetryMargin(train))) return false;
+				/* A clear, unsignalled crossing is part of the surface block.
+				 * Retry on the ordinary PBS cadence even before braking range.
+				 * Do not advance a controlled signal's slot or aspect checks. */
+				if (!from_previous_outlet && HasReservationBrakingRoom(train, ReservationRetryMargin(train)) &&
+						(train->tick_counter % RESERVATION_RETRY_TICKS != 0 ||
+						std::ranges::any_of(route, [](const auto &piece) {
+							return BuriedSignalStyle(piece) || BuriedProgramFacing(piece) != nullptr;
+						}))) return false;
 				/* The native preview follows every bend of a booked crossing.
 				 * Only extend the curved case across unsignalled, unprogrammed rail. */
 				const bool curved = std::ranges::any_of(route, [&](const auto &piece) { return piece.direction != route.front().direction; });
