@@ -7647,6 +7647,89 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "PBS - departure signal just past
 	}
 }
 
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "PBS - retry from inside a native tunnel after the leader clears the next block", "[native-retry]")
+{
+	AutoRestoreBackup<uint8_t> braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	AutoRestoreBackup<bool> headless(_network_dedicated, true);
+	const bool expert = GENERATE(false, true);
+	AutoRestoreBackup<uint8_t> limited(_settings_game.vehicle.realistic_braking_aspect_limited, expert);
+	const auto at = [](uint x) { return TileXY(x, 10); };
+	REQUIRE(Tunnel::CanAllocateItem());
+	auto *t = Tunnel::Create(at(13), at(35), 0, false);
+	auto cleanup = scope_guard([] { _tunnel_pool.CleanPool(); });
+	MakeRailTunnel(at(13), _current_company, t->index, DiagDirection::SW, RAILTYPE_RAIL);
+	MakeRailTunnel(at(35), _current_company, t->index, DiagDirection::NE, RAILTYPE_RAIL);
+	for (uint x = 36; x < 62; x++) MakeRailNormal(at(x), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	for (uint x : {36, 44, 55}) {
+		SB(_m[at(x)].m5, 6, 2, to_underlying(RailTileType::Signals));
+		SetPresentSignals(at(x), SignalAlongTrackdir(TRACKDIR_X_SW));
+		SetSignalType(at(x), TRACK_X, SignalType::Path);
+	}
+
+	/* Move the two fixture trains from their original platform approach. */
+	for (auto *v : {moving, waiting}) {
+		UnreserveRailTrack(v->tile, TRACK_X);
+		v->current_order.Free();
+		v->gcache.cached_weight = 100;
+		v->gcache.cached_power = 1000;
+		v->gcache.cached_max_track_speed = 120;
+		v->acceleration = 8;
+		v->tcache.cached_deceleration = 4;
+		v->tcache.cached_uncapped_decel = 4;
+		v->tcache.cached_tflags |= TCF_RL_BRAKING;
+		v->cur_speed = 120;
+	}
+	Place(moving, 13);
+	moving->x_pos += 17 * TILE_SIZE;
+	moving->track = TRACK_BIT_WORMHOLE;
+	moving->vehstatus.Set(VehState::Hidden);
+	Place(waiting, 42);
+	REQUIRE(TryReserveRailTrack(at(13), TRACK_X));
+	REQUIRE(TryReserveRailTrack(at(35), TRACK_X));
+	for (uint x = 42; x <= 43; x++) REQUIRE(TryReserveRailTrack(at(x), TRACK_X));
+	FillTrainReservationLookAhead(moving);
+	FillTrainReservationLookAhead(waiting);
+	REQUIRE(TryPathReserve(waiting, true));
+	REQUIRE(HasReservedTracks(at(44), TRACK_BIT_X));
+	REQUIRE(moving->lookahead);
+	REQUIRE(moving->lookahead->reservation_end_tile == at(35));
+
+	/* Tile 43 alone is insufficient. The following PBS signal on 44 must
+	 * also be clear before the follower may reserve from 36 through 43. */
+	int clear = -1, extended = -1, prior = -1;
+	bool blocked = false;
+	REQUIRE(GetTrainForReservation(at(44), TRACK_X) == waiting);
+	for (int i = 0; i < 160; i++) {
+		REQUIRE(waiting->Tick());
+		if (prior < 0 && !HasReservedTracks(at(43), TRACK_BIT_X)) prior = i;
+		const bool free = IsWaitingPositionFree(moving, at(43), TRACKDIR_X_SW, true);
+		if (prior >= 0 && HasReservedTracks(at(44), TRACK_BIT_X)) {
+			REQUIRE_FALSE(free);
+			REQUIRE(GetTrainForReservation(at(44), TRACK_X) == waiting);
+			blocked = true;
+		}
+		if (clear < 0 && free) clear = i;
+		REQUIRE(moving->Tick());
+		REQUIRE(moving->lookahead);
+		if (moving->lookahead->reservation_end_tile != at(35)) {
+			extended = i;
+			break;
+		}
+		for (uint j = 36; j < 42; j++) REQUIRE_FALSE(HasReservedTracks(at(j), TRACK_BIT_X));
+	}
+	CAPTURE(prior, clear, extended);
+	REQUIRE(blocked);
+	REQUIRE(prior > 0);
+	REQUIRE(clear > prior);
+	REQUIRE(moving->cur_speed < 120);
+	REQUIRE(moving->lookahead->reservation_end_tile == at(43));
+	REQUIRE(extended >= clear);
+	REQUIRE(extended - clear <= 16);
+	REQUIRE(moving->track == TRACK_BIT_WORMHOLE);
+	REQUIRE(GetTrainForReservation(at(36), TRACK_X) == moving);
+	REQUIRE(GetTrainForReservation(waiting->tile, TRACK_X) == waiting);
+}
+
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "PBS - native tunnel interior waits resume without booking the exit")
 {
 	AutoRestoreBackup<uint8_t> braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});

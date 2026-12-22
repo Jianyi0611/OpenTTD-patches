@@ -16388,6 +16388,20 @@ static bool HasPlainTunnelExitBlock(TileIndex exit, uint spacing)
 	return false;
 }
 
+/** A native tunnel hides the nose but does not interrupt a continuous
+ * reservation. The next PBS signal can be on the first tile after the exit. */
+static bool CanRetryFromInsideTunnel(const Train *front, const TrainReservationLookAhead &ahead)
+{
+	if (front->track != TRACK_BIT_WORMHOLE || !IsTunnelTile(front->tile) || front->IsVirtualOrCarried() ||
+			IsTunnelBridgeWithSignalSimulation(front->tile) || !HasAcrossTunnelBridgeReservation(front->tile)) return false;
+
+	const TileIndex exit = GetOtherTunnelBridgeEnd(front->tile);
+	if (IsTunnelBridgeWithSignalSimulation(exit) || !HasAcrossTunnelBridgeReservation(exit)) return false;
+	return IsPlainRailTile(ahead.reservation_end_tile) ||
+			(ahead.reservation_end_tile == exit && IsValidTrackdir(ahead.reservation_end_trackdir) &&
+					TrackdirExitsTunnelBridge(exit, ahead.reservation_end_trackdir));
+}
+
 /** A failed attempt at a busy short tunnel can defer the next request until
  * the entrance itself. Retry through the normal PBS path when the span clears. */
 static bool ShouldRetryStructureExit(const Train *consist, const Train *front, const TrainReservationLookAhead &ahead)
@@ -16815,11 +16829,13 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 				IsBridgeTile(front->tile) && !IsTunnelBridgeWithSignalSimulation(front->tile) &&
 				IsPlainRailTile(ahead->reservation_end_tile) && HasAcrossTunnelBridgeReservation(front->tile) &&
 				HasAcrossTunnelBridgeReservation(GetOtherTunnelBridgeEnd(front->tile));
+		const bool in_tunnel = ahead != nullptr && CanRetryFromInsideTunnel(front, *ahead);
 		if (consist->UsingRealisticBraking() && consist->cur_speed > 0 && ahead != nullptr &&
 				!ahead->flags.Test(TrainReservationLookAheadFlag::DepotEnd) &&
-				!front->vehstatus.Test(VehState::Hidden) &&
-				((ahead->next_extend_position <= ahead->current_position && (!(front->track & TRACK_BIT_WORMHOLE) || beyond_bridge)) ||
-						ShouldRetryStructureExit(consist, front, *ahead)) &&
+				((in_tunnel && ahead->next_extend_position <= ahead->current_position) ||
+						(!front->vehstatus.Test(VehState::Hidden) &&
+								((ahead->next_extend_position <= ahead->current_position && (!(front->track & TRACK_BIT_WORMHOLE) || beyond_bridge)) ||
+										ShouldRetryStructureExit(consist, front, *ahead)))) &&
 				!HasReservationBrakingRoom(consist, ReservationRetryMargin(consist))) {
 			TryLongReserveChooseTrainTrackFromReservationEnd(consist, true);
 		}
