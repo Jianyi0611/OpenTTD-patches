@@ -6923,18 +6923,69 @@ static bool OnlyOwnTrainOnBridgeEntrance(const Train *consist, const Train *fron
 	return true;
 }
 
-/** Only an unentered, unshared first block directly attached to this exit can be cancelled here. */
-static size_t CancellableBridgeApproachLength(const Train *consist, TileIndex ramp, Trackdir direction)
+/** YAPF reports the last surface tile for a path ending inside a tunnel.
+ * Only a booked continuation up to a real facing head supplies a stopping
+ * point. The ramp itself remains an ordinary, non-stopping track. */
+static bool ReservationEndsAtBuriedSignal(const Train *train, TileIndex tile, Trackdir td)
+{
+	const auto &claims = _underground_reservations.Claims();
+	if (claims.empty()) return false;
+	const auto it = claims.find(train->index);
+	if (it == claims.end()) return false;
+	const auto &path = it->second;
+	if (path.first >= path.end || path.end >= path.route.size() || !BuriedSignalStyle(path.route[path.end])) return false;
+
+	/* A single reservation can cross several tunnels. Check the entrance
+	 * of the last block, not an earlier portal still under the tail. */
+	const TileIndex mouth = GetUndergroundApproach(tile, td);
+	if (mouth == INVALID_TILE) return false;
+	for (size_t i = path.end; i > path.first; --i) {
+		const auto &step = path.route[i - 1];
+		if (IsBuriedPortal(step)) return MatchesBuriedEntrance(step, mouth, td);
+	}
+	return false;
+}
+
+/** Only an unentered, unshared first block attached to this approach can be cancelled. */
+static size_t CancellableBuriedApproachLength(const Train *consist, TileIndex tile, Trackdir direction)
 {
 	const auto it = _underground_reservations.Claims().find(consist->index);
 	if (it == _underground_reservations.Claims().end()) return 0;
 	const auto &path = it->second;
 	if (path.first != 0 || path.end == 0 || path.joined_exit != INVALID_TILE || !path.earlier_exits.empty() ||
-			!path.shared.empty() || !MatchesBuriedEntrance(path.route.front(), GetUndergroundApproach(ramp, direction), direction)) return 0;
+			!path.shared.empty() || IsBuriedPortalExit(path.route.front()) ||
+			!MatchesBuriedEntrance(path.route.front(), GetUndergroundApproach(tile, direction), direction)) return 0;
 	for (const Train *part = consist->First(); part != nullptr; part = part->Next()) {
-		if (IsTrainOnBuriedRail(part)) return 0;
+		if (IsTrainInUndergroundLayer(part) || part->tile == path.route.front().tile) return 0;
 	}
 	return path.route.size();
+}
+
+/** Older saves can contain the first signal block after the surface
+ * extension was rolled back. A missing reservation on an empty plain
+ * approach proves the gap. Rebook normally, including all signal checks. */
+static void ReleaseDetachedBuriedApproach(Train *train)
+{
+	const auto &claims = _underground_reservations.Claims();
+	const auto it = claims.find(train->index);
+	if (it == claims.end() || train->lookahead || train->cur_speed != 0) return;
+	const auto &path = it->second;
+	if (path.first != 0 || path.end == 0 || path.end >= path.route.size() || !path.announced_entries.empty() ||
+			!BuriedSignalStyle(path.route[path.end])) return;
+	const auto &entry = path.route.front();
+	if (!IsBuriedPortal(entry) || IsBuriedPortalExit(entry)) return;
+	/* Do not infer a broken approach across an earlier signal or a
+	 * handover. The gap must precede one continuous first block. */
+	for (size_t i = 1; i <= path.end; ++i) {
+		const auto &step = path.route[i];
+		if (!step.Continues(path.route[i - 1]) || IsBuriedPortal(step) || (i < path.end && BuriedSignalStyle(step))) return;
+	}
+	const auto behind = ReverseDiagDir(TrackdirToExitdir(entry.direction));
+	const TileIndex tile = AddTileIndexDiffCWrap(entry.tile, TileIndexDiffCByDiagDir(behind));
+	if (!IsValidTile(tile) || !IsPlainRailTile(tile) || GetReservedTrackbits(tile) != TRACK_BIT_NONE ||
+			HasVehicleOnTile<VehicleType::Train>(tile, [](const Train *) { return true; })) return;
+	const size_t length = CancellableBuriedApproachLength(train, tile, entry.direction);
+	if (length != 0) _underground_reservations.ReleaseThrough(train->index, length);
 }
 
 /**
@@ -7013,7 +7064,7 @@ void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_t
 		 * exit only for this train's already booked, adjacent buried block. */
 		const TileIndex exit = GetOtherTunnelBridgeEnd(moving_tile);
 		if (IsTunnelBridgeSignalSimulationExit(exit) && HasAcrossTunnelBridgeReservation(exit) &&
-				CancellableBridgeApproachLength(consist, exit, GetTunnelBridgeExitTrackdir(exit)) != 0 &&
+				CancellableBuriedApproachLength(consist, exit, GetTunnelBridgeExitTrackdir(exit)) != 0 &&
 				GetTrainClosestToTunnelBridgeEnd(exit, moving_tile) == consist &&
 				OnlyOwnTrainOnBridgeEntrance(consist, moving_front, moving_tile, exit)) {
 			origin = exit;
@@ -7045,13 +7096,19 @@ void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_t
 	/* Do not attempt to unreserve out of a signalled tunnel/bridge entrance, as this would unreserve the reservations of another train coming in */
 	if (IsTunnelBridgeWithSignalSimulation(tile) && TrackdirExitsTunnelBridge(tile, td) && IsTunnelBridgeSignalSimulationEntranceOnly(tile)) return;
 
-	/* A train can book the first buried block before reaching the bridge.
-	 * Without a joined outlet FollowReservationStep stops at the ramp, so the
-	 * normal release on the far side of a buried route cannot run. */
-	auto release_cancelled_approach = [&](TileIndex ramp, Trackdir direction) {
-		if (!use_moving_front || !IsBridgeTile(ramp) || !IsTunnelBridgeSignalSimulationExit(ramp) ||
-				direction != GetTunnelBridgeExitTrackdir(ramp) || HasAcrossTunnelBridgeReservation(ramp)) return;
-		const size_t length = CancellableBridgeApproachLength(consist, ramp, direction);
+	/* With no joined outlet the surface follower stops at the entrance.
+	 * Cancel the attached first block only when its approach was released. */
+	const bool has_buried_claim = _underground_reservations.Claims().contains(consist->index);
+	auto release_cancelled_approach = [&](TileIndex approach, Trackdir direction) {
+		if (!has_buried_claim) return;
+		if (IsBridgeTile(approach)) {
+			if (!use_moving_front || !IsTunnelBridgeSignalSimulationExit(approach) ||
+					direction != GetTunnelBridgeExitTrackdir(approach) || HasAcrossTunnelBridgeReservation(approach)) return;
+		} else if (HasReservedTracks(approach, TrackToTrackBits(TrackdirToTrack(direction))) ||
+				!ReservationEndsAtBuriedSignal(consist, approach, direction)) {
+			return;
+		}
+		const size_t length = CancellableBuriedApproachLength(consist, approach, direction);
 		if (length != 0) _underground_reservations.ReleaseThrough(consist->index, length);
 	};
 
@@ -7122,7 +7179,7 @@ void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_t
 		/* Don't free first station/bridge/tunnel if we are on it. */
 		if (free_tile || (!(ft.is_station && GetStationIndex(ft.new_tile) == station_id) && !ft.is_tunnel && !ft.is_bridge)) {
 			ClearPathReservation(consist, tile, td);
-			if (ft.is_bridge) release_cancelled_approach(tile, td);
+			release_cancelled_approach(tile, td);
 		}
 		if (update_signal) {
 			AddSideToSignalBuffer(tile, TrackdirToExitdir(td), GetTileOwner(tile));
@@ -8617,7 +8674,8 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, const TileInd
 	check_destination_seen(res_dest);
 
 	/* Reservation target found and free, check if it is safe. */
-	while (!IsSafeWaitingPosition(consist, res_dest.tile, res_dest.trackdir, true, _settings_game.pf.forbid_90_deg)) {
+	while (!IsSafeWaitingPosition(consist, res_dest.tile, res_dest.trackdir, true, _settings_game.pf.forbid_90_deg) &&
+			!ReservationEndsAtBuriedSignal(consist, res_dest.tile, res_dest.trackdir)) {
 		/* Extend reservation until we have found a safe position. */
 		DiagDirection exitdir = TrackdirToExitdir(res_dest.trackdir);
 		TileIndex     next_tile = TileAddByDiagDir(res_dest.tile, exitdir);
@@ -9009,6 +9067,7 @@ TryPathReserveResultFlags TryPathReserveWithResultFlags(Train *consist, bool mar
 			!IsTrainOnBuriedRail(buried_front) && (buried_front->track & TRACK_BIT_MASK) == buried_front->track) {
 		const auto pos = GetNewVehiclePos(buried_front);
 		if (AllLayeredSurfaceStepsBlocked(consist, pos.old_tile, pos.new_tile)) return TPRRF_NONE;
+		ReleaseDetachedBuriedApproach(consist);
 	}
 	if (IsTrainOnBuriedRail(buried_front)) {
 		const bool has_claim = _underground_reservations.Claims().contains(consist->index);

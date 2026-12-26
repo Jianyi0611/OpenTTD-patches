@@ -4125,8 +4125,8 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 			_buried_tracks.emplace(std::pair{0, at(x)}, BuriedTrack{at(x), 0, label, TRACK_BIT_X, _current_company.base()});
 		}
 	};
-	enum class Request { Station, Free, Safe, FreeToEnd, SafeToEnd, AtEntry, ToEntry, NearSignal, InsideSignal, ContinueInside };
-	const auto request = GENERATE(Request::Station, Request::Free, Request::Safe, Request::FreeToEnd, Request::SafeToEnd, Request::AtEntry, Request::ToEntry, Request::NearSignal, Request::InsideSignal, Request::ContinueInside);
+	enum class Request { Station, Free, Safe, FreeToEnd, SafeToEnd, AtEntry, ToEntry, NearSignal, InsideSignal, OrderedSignal, ContinueInside };
+	const auto request = GENERATE(Request::Station, Request::Free, Request::Safe, Request::FreeToEnd, Request::SafeToEnd, Request::AtEntry, Request::ToEntry, Request::NearSignal, Request::InsideSignal, Request::OrderedSignal, Request::ContinueInside);
 	const uint origin = request == Request::AtEntry ? 13 : 11;
 	Place(slow, origin, 24);
 	slow->gcache.cached_weight = 100;
@@ -4145,6 +4145,77 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 		SetPresentSignals(at(x), SignalAlongTrackdir(TRACKDIR_X_SW));
 		SetSignalType(at(x), TRACK_X, SignalType::Path);
 	};
+	if (request == Request::OrderedSignal) {
+		/* Go through ChooseTrainTrack's post-YAPF check. Checking just
+		 * the pathfinder misses a rollback at the last surface tile. */
+		const bool retry = GENERATE(false, true);
+		CAPTURE(retry);
+		crossing(14);
+		_buried_tracks.at({0, at(17)}).signals = TrackdirToTrackdirBits(TRACKDIR_X_SW);
+		signal_at(30);
+		Station *target = Station::Create(at(35));
+		target->owner = _current_company;
+		target->facilities = {StationFacility::Train};
+		target->train_station = TileArea(target->xy, 1, 1);
+		target->rect.BeforeAddTile(target->xy, StationRect::ADD_FORCE);
+		MakeRailStation(target->xy, _current_company, target->index, Axis::X, 0, RAILTYPE_RAIL);
+		slow->current_order.MakeGoToStation(target->index);
+		slow->dest_tile = target->xy;
+		if (retry) {
+			/* A saved pre-fix train holds its first block without the
+			 * surface approach. Another train can still bar the way. */
+			std::vector<UndergroundRouteStep> route;
+			for (uint x = 14; x <= 18; ++x) route.push_back({at(x), TRACKDIR_X_SW, 0, 0});
+			enum class Protection { None, Connected, Occupied, Detector, Signal, Tail, Reversed };
+			const auto protection = GENERATE(Protection::None, Protection::Connected, Protection::Occupied,
+					Protection::Detector, Protection::Signal, Protection::Tail, Protection::Reversed);
+			CAPTURE(protection);
+			REQUIRE(_underground_reservations.Restore(slow->index, route, protection == Protection::Tail ? 1 : 0, 3));
+			slow->flags.Set(VehicleRailFlag::Stuck);
+			if (protection == Protection::Connected) REQUIRE(TryReserveRailTrack(at(13), TRACK_X));
+			if (protection == Protection::Occupied) Place(medium, 13, 24);
+			if (protection == Protection::Detector) _underground_reservations.MarkEntryAnnounced(slow->index, at(14));
+			if (protection == Protection::Signal) _buried_tracks.at({0, at(16)}).signals = TrackdirToTrackdirBits(TRACKDIR_X_SW);
+			if (protection == Protection::Reversed) _buried_tracks.at({0, at(17)}).signals = TrackdirToTrackdirBits(TRACKDIR_X_NE);
+			REQUIRE(_underground_reservations.Restore(fast->index, {{at(17), TRACKDIR_X_SW, 0, 0}}, 0));
+			const bool reserved = TryPathReserve(slow);
+			const auto &claims = _underground_reservations.Claims();
+			REQUIRE(claims.contains(fast->index));
+			CHECK(claims.at(fast->index).route.front().tile == at(17));
+			CHECK(claims.at(fast->index).end == 1);
+			CHECK_FALSE(HasReservedTracks(at(19), TRACK_BIT_X));
+			if (protection != Protection::None) {
+				/* A train may rejoin its own approach up to the signal.
+				 * Neither train may lose its existing protection. */
+				REQUIRE(claims.contains(slow->index));
+				const auto &held = claims.at(slow->index);
+				if (protection == Protection::Connected) CHECK(HasReservedTracks(at(13), TRACK_BIT_X));
+				if (protection == Protection::Detector) CHECK(held.announced_entries == std::vector{at(14)});
+				CHECK(held.first == (protection == Protection::Tail ? 1 : 0));
+				CHECK(held.end == 3);
+				return;
+			}
+			CHECK_FALSE(reserved);
+			CHECK_FALSE(HasReservedTracks(at(13), TRACK_BIT_X));
+			CHECK_FALSE(claims.contains(slow->index));
+			REQUIRE(_underground_reservations.ReleaseThrough(fast->index, 1));
+		}
+		CHECK_FALSE(IsSafeWaitingPosition(slow, at(13), TRACKDIR_X_SW, true));
+		const bool booked = TryPathReserve(slow);
+		CHECK(booked);
+		CHECK(HasReservedTracks(at(12), TRACK_BIT_X));
+		CHECK(HasReservedTracks(at(13), TRACK_BIT_X));
+		REQUIRE(_underground_reservations.Claims().contains(slow->index));
+		const auto &claim = _underground_reservations.Claims().at(slow->index);
+		REQUIRE(claim.end == 3);
+		CHECK(claim.route[claim.end].tile == at(17));
+		CHECK_FALSE(HasReservedTracks(at(19), TRACK_BIT_X));
+		FreeTrainTrackReservation(slow);
+		CHECK(HasReservedTracks(at(origin), TRACK_BIT_X));
+		CHECK_FALSE(HasReservedTracks(at(13), TRACK_BIT_X));
+		CHECK_FALSE(_underground_reservations.Claims().contains(slow->index));
+		return;
+	}
 	if (request == Request::ContinueInside) {
 		/* The next block extends across an unmarked outlet and possibly
 		 * another crossing. There is nowhere to wait between them. */
