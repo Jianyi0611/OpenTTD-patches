@@ -1752,6 +1752,25 @@ static bool IsBuriedExitOccupied(const Train *train, const UndergroundRouteStep 
 	return true;
 }
 
+/** Reject even a hidden vehicle, a detached part, a live lookahead or a
+ * link from another layer before releasing an apparently disconnected run. */
+static bool HasLiveReservationReference(const std::set<TileIndex> &checked)
+{
+	for (const auto &[id, path] : _underground_reservations.Claims()) {
+		if (checked.contains(path.joined_exit) || std::ranges::any_of(path.earlier_exits,
+				[&](TileIndex mouth) { return checked.contains(mouth); })) return true;
+		for (size_t i = path.first; i < path.end; ++i) {
+			const auto &step = path.route[i];
+			if (checked.contains(step.tile) && IsBuriedPortal(step)) return true;
+		}
+	}
+	for (const Train *part : Train::Iterate()) {
+		if (checked.contains(part->tile) || checked.contains(TileVirtXY(part->x_pos, part->y_pos)) ||
+				(part->lookahead && checked.contains(part->lookahead->reservation_end_tile))) return true;
+	}
+	return false;
+}
+
 /** Trace a reservation starting on a plain PBS signal just outside a free
  * portal. A turnout is followed only along its uniquely reserved track.
  * No release is made until both ends, every vehicle and each join are checked. */
@@ -1788,18 +1807,7 @@ static void RecoverDetachedSignalRoute(const Train *train, const UndergroundRout
 		td = FindFirstTrackdir(booked);
 	}
 
-	for (const auto &[id, path] : _underground_reservations.Claims()) {
-		if (checked.contains(path.joined_exit) || std::ranges::any_of(path.earlier_exits,
-				[&](TileIndex mouth) { return checked.contains(mouth); })) return;
-		for (size_t i = path.first; i < path.end; ++i) {
-			const auto &step = path.route[i];
-			if (checked.contains(step.tile) && IsBuriedPortal(step)) return;
-		}
-	}
-	for (const Train *part : Train::Iterate()) {
-		if (checked.contains(part->tile) || checked.contains(TileVirtXY(part->x_pos, part->y_pos)) ||
-				(part->lookahead && checked.contains(part->lookahead->reservation_end_tile))) return;
-	}
+	if (HasLiveReservationReference(checked)) return;
 	for (const auto &[booked_tile, direction] : segment) UnreserveRailTrack(booked_tile, TrackdirToTrack(direction));
 	for (Trackdir signal : {initial, ReverseTrackdir(initial)}) {
 		if (!HasSignalOnTrackdir(first, signal)) continue;
@@ -6866,6 +6874,72 @@ bool TryClearOrphanedStationPlatform(TileIndex tile)
 	SetRailStationPlatformReservation(tile, DiagDirToDiagTrackdir(ReverseDiagDir(dir)), false);
 	MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
 	Debug(misc, 0, "Cleared orphaned platform reservation at {} ({},{})", tile.base(), TileX(tile), TileY(tile));
+	return true;
+}
+
+/** An old turnback reservation can survive beyond a completely free platform.
+ * Only a stopped retry at the intended station may repair it. Require a closed
+ * end and an unbroken run from the exit signal, through a red return signal
+ * and a waypoint. An unreserved gap or failure to follow is never proof. */
+bool TryClearDetachedTurnback(const Train *train, TileIndex platform, Trackdir td)
+{
+	if (!IsRailStationTile(platform) || IsDiagonalRailStationTile(platform) || !IsDiagonalTrackdir(td) ||
+			GetRailStationTrack(platform) != TrackdirToTrack(td) || PortalExitReservationAttempt::IsActive()) return false;
+	const Train *consist = train->Primary();
+	if (consist->cur_speed != 0 || !consist->flags.Test(VehicleRailFlag::Stuck) ||
+			!consist->current_order.IsType(OT_GOTO_STATION) || consist->current_order.GetDestination() != GetStationIndex(platform) ||
+			IsTrainOnBuriedRail(consist->GetMovingFront())) return false;
+
+	const DiagDirection dir = TrackdirToExitdir(td);
+	const TileIndex first = TileAddByDiagDir(platform, dir);
+	if (!IsPlainRailTile(first) || GetTrackBits(first) != TrackToTrackBits(TrackdirToTrack(td)) ||
+			!HasPbsSignalOnTrackdir(first, td) || GetSignalStateByTrackdir(first, td) != SignalState::Green) return false;
+
+	std::set<TileIndex> checked;
+	for (TileIndex t = platform; IsCompatibleTrainStationTile(t, platform); t = TileAddByDiagDir(t, ReverseDiagDir(dir))) {
+		if (HasStationReservation(t) || GetTileOwner(t) != consist->owner || !checked.insert(t).second) return false;
+	}
+	if (checked.empty()) return false;
+
+	std::vector<std::pair<TileIndex, Trackdir>> segment;
+	CFollowTrackRail follower(train, train->GetIndirectCompatibleRailTypes());
+	bool return_signal = false;
+	bool waypoint = false;
+	TileIndex tile = platform;
+	for (;;) {
+		const TileIndex next = TileAddByDiagDir(tile, TrackdirToExitdir(td));
+		if (!IsValidTile(next)) return false;
+		if (IsTileType(next, TileType::Clear) || IsTileType(next, TileType::Trees)) {
+			if (!waypoint || !IsPlainRailTile(tile) || GetTrackBits(tile) != TrackToTrackBits(TrackdirToTrack(td))) return false;
+			break;
+		}
+		if (segment.size() == 64 || (!IsPlainRailTile(next) && !IsRailWaypointTile(next)) ||
+				GetTileOwner(next) != consist->owner || _unfinished_portals.contains(next) || !checked.insert(next).second ||
+				!follower.Follow(tile, td) || follower.tiles_skipped != 0 || follower.new_tile != next) return false;
+		const TrackBits bits = GetReservedTrackbits(next);
+		const TrackdirBits booked = follower.new_td_bits & TrackBitsToTrackdirBits(bits);
+		if (!HasExactlyOneBit(bits) || !HasExactlyOneBit(booked)) return false;
+		tile = next;
+		td = FindFirstTrackdir(booked);
+		const Track track = TrackdirToTrack(td);
+		if (GetTrainForReservation(tile, track) != nullptr) return false;
+		if (IsRailWaypointTile(tile)) {
+			if (!return_signal || waypoint) return false;
+			waypoint = true;
+		} else if (HasSignals(tile)) {
+			const Trackdir facing = tile == first ? td : ReverseTrackdir(td);
+			if (return_signal || GetTrackBits(tile) != bits || IsRestrictedSignal(tile) ||
+					GetPresentSignals(tile) != SignalAlongTrackdir(facing) || GetSignalType(tile, track) != SignalType::Path) return false;
+			if (tile != first) {
+				if (GetSignalStateByTrackdir(tile, facing) != SignalState::Red) return false;
+				return_signal = true;
+			}
+		}
+		segment.emplace_back(tile, td);
+	}
+	if (HasLiveReservationReference(checked)) return false;
+	for (const auto &[t, direction] : segment) UnreserveRailTrackdir(t, direction);
+	if (_extra_aspects > 0) PropagateAspectChange(first, segment.front().second, 0);
 	return true;
 }
 

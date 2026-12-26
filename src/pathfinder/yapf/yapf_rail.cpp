@@ -27,6 +27,7 @@
 
 /* Station platform reservation repair, defined in train_cmd.cpp. */
 bool TryClearOrphanedStationPlatform(TileIndex tile);
+bool TryClearDetachedTurnback(const Train *train, TileIndex platform, Trackdir td);
 
 #if defined(UNIX) && defined(__GLIBC__)
 #include <unistd.h>
@@ -529,7 +530,9 @@ public:
 			 * train holding it left without passing the platform end - release it
 			 * and test the position again instead of dropping the whole path. */
 			const TileIndex ahead = TileAddByDiagDir(wait_tile, TrackdirToExitdir(wait_td));
-			if (!TryClearOrphanedStationPlatform(ahead)) return false;
+			/* A detached turnback beyond an empty platform blocks the same check.
+			 * Never repair it from inside a pending underground reservation. */
+			if (!TryClearOrphanedStationPlatform(ahead) && (acquired != 0 || !TryClearDetachedTurnback(train, wait_tile, wait_td))) return false;
 			if (!IsWaitingPositionFree(train, wait_tile, wait_td, false, &restricted_signal_state, extend_from_own_track)) return false;
 		}
 

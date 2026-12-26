@@ -3116,6 +3116,76 @@ protected:
 
 #include "early_rail_route.inc"
 
+TEST_CASE_METHOD(AutomaticYieldFixture, "PBS - a detached turnback beyond an empty destination platform", "[pbs-platform-stub]")
+{
+	const auto at = [](uint x) { return TileXY(x, 24); };
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	for (uint x = 11; x <= 29; ++x) MakeRailNormal(at(x), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	Station *station = Station::Create(at(15));
+	station->owner = _current_company;
+	station->facilities = {StationFacility::Train};
+	station->train_station = TileArea(at(15), 6, 1);
+	for (uint x = 15; x <= 20; ++x) {
+		station->rect.BeforeAddTile(at(x), StationRect::ADD_FORCE);
+		MakeRailStation(at(x), _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
+	}
+	Waypoint *waypoint = Waypoint::Create(at(28));
+	waypoint->owner = _current_company;
+	MakeRailWaypoint(at(28), _current_company, waypoint->index, Axis::X, 0, RAILTYPE_RAIL);
+	auto signal = [&](uint x, Trackdir td, SignalState state) {
+		SB(_m[at(x)].m5, 6, 2, to_underlying(RailTileType::Signals));
+		SetPresentSignals(at(x), SignalAlongTrackdir(td));
+		SetSignalType(at(x), TRACK_X, SignalType::Path);
+		SetSignalStateByTrackdir(at(x), td, state);
+	};
+	signal(21, TRACKDIR_X_SW, SignalState::Green);
+	signal(27, TRACKDIR_X_NE, SignalState::Red);
+	Place(slow, 11, 24);
+	slow->current_order.MakeGoToStation(station->index);
+	slow->dest_tile = station->xy;
+	slow->cur_speed = 0;
+	slow->flags.Set(VehicleRailFlag::Stuck);
+	slow->gcache.cached_weight = 100;
+	slow->tcache.cached_deceleration = slow->tcache.cached_uncapped_decel = 4;
+	slow->tcache.cached_tflags |= TCF_RL_BRAKING;
+	REQUIRE(TryReserveRailTrack(at(11), TRACK_X));
+	for (uint x = 21; x <= 29; ++x) REQUIRE(TryReserveRailTrack(at(x), TRACK_X));
+	REQUIRE_FALSE(IsWaitingPositionFree(slow, at(20), TRACKDIR_X_SW, false));
+
+	bool recover = false;
+	SECTION("the platform can be booked without reserving its abandoned continuation") { recover = true; }
+	SECTION("a tail still occupies the turnout side") { Place(medium, 24, 24); }
+	SECTION("a live endpoint still names the buffer stop") {
+		medium->lookahead = std::make_unique<TrainReservationLookAhead>();
+		medium->lookahead->reservation_end_tile = at(29);
+		medium->lookahead->reservation_end_trackdir = TRACKDIR_X_SW;
+	}
+	SECTION("an empty gap in the reservation is not a terminal") { UnreserveRailTrack(at(25), TRACK_X); }
+	SECTION("the rails continue past the reservation") { MakeRailNormal(at(30), _current_company, TRACK_BIT_X, RAILTYPE_RAIL); }
+	SECTION("an opposing signal also grants a route") { SetSignalStateByTrackdir(at(27), TRACKDIR_X_NE, SignalState::Green); }
+	SECTION("an unrestricted signal is required") { SetRestrictedSignal(at(21), true); }
+	SECTION("a first approach is not a stopped retry") { slow->flags.Reset(VehicleRailFlag::Stuck); }
+	SECTION("a portal reservation transaction is in progress") {
+		PortalExitReservationAttempt attempt(slow);
+		PBSTileInfo end;
+		bool found = false;
+		YapfTrainChooseTrack(slow, at(12), DiagDirection::SW, TRACK_BIT_X, found, true, &end, nullptr);
+		CHECK_FALSE(end.okay);
+		for (uint x = 21; x <= 29; ++x) CHECK(HasReservedTracks(at(x), TRACK_BIT_X));
+		return;
+	}
+	const bool gap = !HasReservedTracks(at(25), TRACK_BIT_X);
+	PBSTileInfo end;
+	bool found = false;
+	YapfTrainChooseTrack(slow, at(12), DiagDirection::SW, TRACK_BIT_X, found, true, &end, nullptr);
+	CHECK(end.okay == recover);
+	if (recover) CHECK(end.tile == at(20));
+	CHECK(HasReservedTracks(at(11), TRACK_BIT_X));
+	for (uint x = 15; x <= 20; ++x) CHECK(HasReservedTracks(at(x), TRACK_BIT_X) == recover);
+	for (uint x = 21; x <= 29; ++x) CHECK(HasReservedTracks(at(x), TRACK_BIT_X) == (!recover && !(gap && x == 25)));
+	CHECK(GetSignalStateByTrackdir(at(21), TRACKDIR_X_SW) == (recover ? SignalState::Red : SignalState::Green));
+}
+
 TEST_CASE_METHOD(AutomaticYieldFixture, "PBS - use the signal aspect after the front reserves its first block", "[pbs-live-aspect]")
 {
 	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_ORIGINAL});
