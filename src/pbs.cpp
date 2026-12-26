@@ -1237,9 +1237,10 @@ static bool OccupiesRequestedTrack(const Train *part, TileIndex tile, Track trac
  * Find a foreign consist physically occupying the track of the reservation
  * chain that starts at the given train's moving front.
  * @param v The train whose reserved path is inspected.
- * @return a vehicle of the first foreign consist found on the chain, or nullptr.
+ * @param is_allowed Predicate for foreign trains that may share the path.
+ * @return the lowest-ID blocking primary on the chain, or nullptr.
  */
-Train *FindForeignTrainOnReservation(const Train *v)
+Train *FindForeignTrainOnReservation(const Train *v, const std::function<bool(const Train *)> &is_allowed)
 {
 	const Train *front = v->GetMovingFront();
 	if (!HasReservedTracks(front->tile, front->track) && !IsRailStationTile(front->tile)) return nullptr;
@@ -1267,10 +1268,13 @@ Train *FindForeignTrainOnReservation(const Train *v)
 						if (offset > GetTunnelBridgeSignalSimulationSpacing(tile) && offset < DistanceManhattan(tile, GetOtherTunnelBridgeEnd(tile)) &&
 								tile + TileOffsByDiagDir(GetTunnelBridgeDirection(tile)) * offset == pos) continue;
 					}
-					/* The geometric split-part check above is authoritative: even on
-					 * the cut tile, a real vehicle ahead must block the reservation. */
-					result = u;
-					return true;
+					/* Scan the entire chain and keep the lowest foreign primary
+					 * that is not allowed; first-match order depends on tile
+					 * enumeration and can miss a blocking train behind an
+					 * allowed couple partner. */
+					if (is_allowed && is_allowed(u)) continue;
+					Train *primary = u->Primary();
+					if (result == nullptr || primary->index < result->Primary()->index) result = primary;
 				}
 				return false;
 			});
@@ -2137,7 +2141,7 @@ TraceRestrictPreviousSignal VehiclePosTraceRestrictPreviousSignalCallback(const 
 			if (rail != _buried_tracks.end() && HasBit(rail->second.signals, first->direction)) {
 				return {first->tile, first->direction, rail->second.level};
 			}
-			if (IsBuriedPortalExit(*first)) break;
+			if (IsBuriedPortalExit(*first) && (std::next(first) == end || !ContinuesBuriedRoute(*first, *std::next(first)))) break;
 		}
 		return {};
 	};
@@ -2156,7 +2160,7 @@ TraceRestrictPreviousSignal VehiclePosTraceRestrictPreviousSignalCallback(const 
 			});
 			if (first == end) return {};
 			if (mode == TRPESAF_RES_END) {
-				if (end == path.route.end() || IsBuriedPortalExit(*std::prev(end)) || !end->Continues(*std::prev(end))) return {};
+				if (end == path.route.end() || !ContinuesBuriedRoute(*std::prev(end), *end)) return {};
 				return buried_signal(end, std::next(end));
 			}
 			return buried_signal(first, end);

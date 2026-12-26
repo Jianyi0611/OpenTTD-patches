@@ -323,6 +323,7 @@ struct Train final : public GroundVehicle<Train, VehicleType::Train> {
 	uint Crash(bool flooded = false) override;
 	Money CalculateCurrentOverallValue() const;
 	Trackdir GetVehicleTrackdir() const override;
+	TileIndex GetCargoTile() const override;
 	TileIndex GetOrderStationLocation(StationID station) override;
 	ClosestDepot FindClosestDepot() const override;
 
@@ -361,6 +362,10 @@ struct Train final : public GroundVehicle<Train, VehicleType::Train> {
 	void UpdateAcceleration();
 
 	bool ConsistNeedsRepair() const;
+	/** Whether any part of this consist triggers the depot/bridge speed reduction. */
+	bool ConsistNeedsSpeedReduction() const;
+	/** Refresh the ConsistSpeedReduction flag on this consist's primary. */
+	void RefreshConsistSpeedReductionFlag();
 
 private:
 	MaxSpeedInfo GetCurrentMaxSpeedInfoInternal(bool update_state) const;

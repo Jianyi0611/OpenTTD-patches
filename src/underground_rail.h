@@ -185,6 +185,9 @@ bool ExtendUndergroundStationJourney(Train *train);
 bool ReplanBuriedSuffix(Train *train, bool immediate = false);
 bool ReplanBlockedUndergroundSignal(const Train *train);
 TileIndex PlanUndergroundExit(const Train *train, TileIndex entrance, std::vector<UndergroundRouteStep> &route);
+/** Static reachability probe for a surface station/waypoint from a portal.
+ * Ignores temporary red signals and returns true when the answer is unknown. */
+bool BuriedEntranceHasSurfaceExitRoute(const Train *train, TileIndex entrance);
 TileIndex FindLaidTunnelAt(TileIndex tile, int level);
 void NotifyBuriedTrackLayoutChange();
 void ChangeOwnerOfBuriedRail(Owner old_owner, Owner new_owner);
@@ -203,6 +206,32 @@ void SetUndergroundRailView(bool enabled, int level);
 bool IsBuriedPortal(const UndergroundRouteStep &step);
 /** A layered route step whose travel direction leads out onto the surface. */
 bool IsBuriedPortalExit(const UndergroundRouteStep &step);
+
+/** Only a facing, physically contiguous entrance can follow an outlet
+ * without an intervening surface reservation. */
+inline bool ContinuesBuriedRoute(const UndergroundRouteStep &previous, const UndergroundRouteStep &next)
+{
+	return next.Continues(previous) && (!IsBuriedPortalExit(previous) || (IsBuriedPortal(next) && !IsBuriedPortalExit(next)));
+}
+
+/** An exit portal immediately followed by its facing entrance is an interior
+ * link between two buried sections, not a surface outlet. */
+inline bool IsChainedBuriedPortalExit(const std::vector<UndergroundRouteStep> &route, size_t index)
+{
+	return index + 1 < route.size() && IsBuriedPortalExit(route[index]) && ContinuesBuriedRoute(route[index], route[index + 1]);
+}
+
+/** Only a surface outlet hands the route back to the native rail follower.
+ * Inspect the next planned step even if the current search window is shorter. */
+template <typename Iterator>
+Iterator FindBuriedSurfaceExit(const std::vector<UndergroundRouteStep> &route, Iterator first, Iterator end)
+{
+	for (; first != end; ++first) {
+		if (IsBuriedPortalExit(*first) && !IsChainedBuriedPortalExit(route, first - route.begin())) break;
+	}
+	return first;
+}
+
 /** Resolve the native signal face for this physical portal and travel direction. */
 BuriedLegacySignal GetBuriedLegacySignal(const UndergroundRouteStep &step);
 bool CanPassBuriedLegacyOutlet(const Train *train, const UndergroundRouteStep &step);
