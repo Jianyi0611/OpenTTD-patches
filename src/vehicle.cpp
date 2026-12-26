@@ -2099,15 +2099,17 @@ void RemoveVirtualTrainsOfUser(ClientID user)
 /**
  * Add vehicle sprite for drawing to the screen.
  * @param v Vehicle to draw.
+ * @param draw_hidden Draw a normally hidden vehicle in its visible layer.
+ * @param clip Visible portion at the tunnel mouth, or nullptr for a complete sprite.
  */
-static void DoDrawVehicle(const Vehicle *v, bool inside_cut = false)
+static void DoDrawVehicle(const Vehicle *v, bool draw_hidden = false, const SubSprite *clip = nullptr)
 {
 	PaletteID pal = PAL_NONE;
 
 	if (v->vehstatus.Test(VehState::DefaultPalette)) pal = v->vehstatus.Test(VehState::Crashed) ? PALETTE_CRASH : GetVehiclePalette(v);
 
 	/* Check whether the vehicle shall be transparent due to the game state */
-	bool shadowed = !inside_cut && v->vehstatus.Any({VehState::Shadow, VehState::Hidden});
+	bool shadowed = !draw_hidden && v->vehstatus.Any({VehState::Shadow, VehState::Hidden});
 
 	if (v->type == VehicleType::Effect) {
 		/* Check whether the vehicle shall be transparent/invisible due to GUI settings.
@@ -2133,7 +2135,7 @@ static void DoDrawVehicle(const Vehicle *v, bool inside_cut = false)
 	for (uint i = 0; i < v->sprite_seq.count; ++i) {
 		PaletteID pal2 = v->sprite_seq.seq[i].pal;
 		if (!pal2 || v->vehstatus.Test(VehState::Crashed)) pal2 = pal;
-		AddSortableSpriteToDraw(v->sprite_seq.seq[i].sprite, pal2, v->x_pos, v->y_pos, v->z_pos, v->bounds, shadowed, nullptr, special_flags);
+		AddSortableSpriteToDraw(v->sprite_seq.seq[i].sprite, pal2, v->x_pos, v->y_pos, v->z_pos, v->bounds, shadowed, clip, special_flags);
 	}
 	EndSpriteCombine();
 }
@@ -2178,6 +2180,41 @@ static bool IsRoadVehicleVisibleInCut(const Vehicle *v)
 	return level != INT16_MIN && level == _rail_slice_level;
 }
 
+/** A PXP train changes simulation layer at the tile edge. On the surface,
+ * keep drawing the exposed part of the train up to the native tunnel mask.
+ * Use the physical position: the train's tile can still be the entry anchor. */
+static const SubSprite *GetTrainPortalClip(const Vehicle *v)
+{
+	if (_underground_rail_view || v->type != VehicleType::Train || !v->vehstatus.Test(VehState::Hidden)) return nullptr;
+	const Train *part = Train::From(v);
+	if (!IsTrainOnBuriedRail(part) || part->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) return nullptr;
+	const auto portal = GetBuriedRailPortal(TileVirtXY(part->x_pos, part->y_pos));
+	if (!portal || part->z_pos != portal->entry_level * int(TILE_HEIGHT) ||
+			part->track != TrackToTrackBits(TrackdirToTrack(portal->direction))) return nullptr;
+
+	const DiagDirection dir = TrackdirToExitdir(portal->direction);
+	const int pos = (DiagDirToAxis(dir) == Axis::X ? part->x_pos : part->y_pos) & TILE_UNIT_MASK;
+	const int frame = (dir == DiagDirection::NE || dir == DiagDirection::NW) ? TILE_SIZE - 1 - pos : pos;
+	extern const DiagDirectionIndexArray<uint8_t> _tunnel_visibility_frame;
+	if (frame >= _tunnel_visibility_frame[dir]) return nullptr;
+
+	/* The portal overlays the train, but tall sprites can poke through the far
+	 * side of the roof. Clip at the back of the opening in projected sprite
+	 * coordinates. The viewport retains these pointers until the draw pass. */
+	static constexpr int extent = TILE_SIZE;
+	static constexpr auto clips = [] {
+		std::array<std::array<SubSprite, 2>, 2 * extent + 1> result{};
+		for (int offset = -extent; offset <= extent; ++offset) {
+			const int centre = 2 * offset;
+			result[extent + offset][0] = {INT16_MIN, INT16_MIN, centre + extent / 2 - 1, INT16_MAX};
+			result[extent + offset][1] = {centre - extent / 2, INT16_MIN, INT16_MAX, INT16_MAX};
+		}
+		return result;
+	}();
+	const int offset = int(part->x_pos & TILE_UNIT_MASK) - int(part->y_pos & TILE_UNIT_MASK);
+	return &clips[extent + offset][dir == DiagDirection::SW || dir == DiagDirection::NW];
+}
+
 static bool IsTrainVisibleInCut(const Vehicle *v)
 {
 	if (!_underground_rail_view || v->type != VehicleType::Train || !IsTrainInsideRailTunnel(Train::From(v))) return false;
@@ -2214,12 +2251,13 @@ void ViewportAddVehiclesIntl(DrawPixelInfo *dpi)
 
 			while (v != nullptr) {
 
-				const bool inside_cut = IsTrainVisibleInCut(v);
+				const SubSprite *portal_clip = GetTrainPortalClip(v);
+				const bool tunnel_train = portal_clip != nullptr || IsTrainVisibleInCut(v);
 				const bool road_cut = IsRoadVehicleVisibleInCut(v);
 				/* Like a train on buried rail: a buried road vehicle is only shown at its own cut plane. */
 				const bool road_hidden = v->type == VehicleType::Road && RoadVehicle::From(v)->buried_level != INT16_MIN && !road_cut;
 				if (road_hidden) { v = v->hash_viewport_next; continue; }
-				if (inside_cut || road_cut || v->IsDrawn()) {
+				if (tunnel_train || road_cut || v->IsDrawn()) {
 					if (update_vehicles &&
 							HasBit(v->vcache.cached_veh_flags, VCF_IMAGE_REFRESH) &&
 							ul <= v->coord.right &&
@@ -2242,7 +2280,7 @@ void ViewportAddVehiclesIntl(DrawPixelInfo *dpi)
 							t <= v->coord.bottom &&
 							r >= v->coord.left &&
 							b >= v->coord.top) {
-						if (inside_cut || road_cut || !_underground_rail_view || v->z_pos <= _rail_slice_level * int(TILE_HEIGHT)) DoDrawVehicle(v, inside_cut || road_cut);
+						if (tunnel_train || road_cut || !_underground_rail_view || v->z_pos <= _rail_slice_level * int(TILE_HEIGHT)) DoDrawVehicle(v, tunnel_train || road_cut, portal_clip);
 					}
 				}
 				v = v->hash_viewport_next;
@@ -2360,12 +2398,20 @@ Vehicle *CheckClickOnVehicle(const Viewport *vp, int x, int y)
 			Vehicle *v = _vehicle_viewport_hash[hx + hy]; // already masked & 0xFFF
 
 			while (v != nullptr) {
+				const SubSprite *portal_clip = GetTrainPortalClip(v);
 				if (!v->vehstatus.Test(VehState::Unclickable) &&
 					((IsRoadVehicleVisibleInCut(v) || v->type != VehicleType::Road || RoadVehicle::From(v)->buried_level == INT16_MIN) &&
-					(IsTrainVisibleInCut(v) || IsRoadVehicleVisibleInCut(v) || (v->IsDrawn() && (!_underground_rail_view || v->z_pos <= _rail_slice_level * int(TILE_HEIGHT))))) &&
+					(portal_clip != nullptr || IsTrainVisibleInCut(v) || IsRoadVehicleVisibleInCut(v) || (v->IsDrawn() && (!_underground_rail_view || v->z_pos <= _rail_slice_level * int(TILE_HEIGHT))))) &&
 					x >= v->coord.left && x <= v->coord.right &&
 					y >= v->coord.top && y <= v->coord.bottom) {
 
+					if (portal_clip != nullptr) {
+						const int dx = x - RemapCoords(v->x_pos, v->y_pos, v->z_pos).x;
+						if (dx < portal_clip->left * int(ZOOM_BASE) || dx >= (portal_clip->right + 1) * int(ZOOM_BASE)) {
+							v = v->hash_viewport_next;
+							continue;
+						}
+					}
 					dist = std::max(
 						abs(((v->coord.left + v->coord.right) >> 1) - x),
 						abs(((v->coord.top + v->coord.bottom) >> 1) - y)

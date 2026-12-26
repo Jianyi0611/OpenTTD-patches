@@ -3116,6 +3116,99 @@ protected:
 
 #include "early_rail_route.inc"
 
+TEST_CASE_METHOD(AutomaticYieldFixture, "PBS - use the signal aspect after the front reserves its first block", "[pbs-live-aspect]")
+{
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_ORIGINAL});
+	AutoRestoreBackup<uint8_t> backoff(_settings_game.pf.path_backoff_interval, 20);
+	const TileIndex gate = TileXY(29, 10);
+	const TileIndex middle = TileXY(31, 10);
+	const TileIndex approach = TileXY(28, 10);
+	Place(fast, 28, 10);
+	fast->x_pos = 29 * TILE_SIZE - 1;
+	fast->gcache.cached_weight = fast->tcache.cached_veh_weight = 100;
+	fast->current_order.MakeDummy();
+	fast->cur_speed = 15;
+	REQUIRE(TryReserveRailTrack(approach, TRACK_X));
+	SB(_m[gate].m5, 6, 2, to_underlying(RailTileType::Signals));
+	SetPresentSignals(gate, SignalAlongTrackdir(TRACKDIR_X_SW));
+	SetSignalType(gate, TRACK_X, SignalType::Path);
+	SetSignalStateByTrackdir(gate, TRACKDIR_X_SW, SignalState::Red);
+	REQUIRE(GetSignalStateByTrackdir(gate, TRACKDIR_X_SW) == SignalState::Red);
+
+	SECTION("retry an approach before reaching the last pixel") {
+		fast->x_pos -= 5;
+		fast->tick_counter = 5; // Between the periodic look-ahead checks.
+		fast->cur_speed = 128;
+		fast->progress = fast->GetAdvanceDistance() - 1;
+		fast->gcache.cached_max_track_speed = fast->vcache.cached_max_speed;
+		fast->tcache.cached_max_curve_speed = UINT16_MAX;
+		bool open = false;
+		SECTION("free signal") { open = true; }
+		SECTION("look-ahead disabled") { _settings_game.pf.path_backoff_interval = 255; }
+		SECTION("only a tail-clearance marker") {
+			Marker(29, 10, AutoYieldRole::Clear);
+			SetSignalStateByTrackdir(gate, TRACKDIR_X_SW, SignalState::Red);
+			open = true;
+		}
+		SECTION("a train still owns the far signal") {
+			Place(medium, 33, 10);
+			REQUIRE(TryReserveRailTrack(medium->tile, TRACK_X));
+		}
+		SECTION("a wait program is not a clearance marker") {
+			auto *program = Marker(29, 10, AutoYieldRole::Clear);
+			TraceRestrictInstructionItem wait{0};
+			wait.SetType(TRIT_WAIT_AT_PBS);
+			program->items.push_back(wait.AsProgramItem());
+			REQUIRE(program->Validate().Succeeded());
+			SetSignalStateByTrackdir(gate, TRACKDIR_X_SW, SignalState::Red);
+		}
+		REQUIRE(fast->Tick());
+		REQUIRE(fast->tile == approach);
+		CHECK(HasReservedTracks(gate, TRACK_BIT_X) == open);
+		CHECK((GetSignalStateByTrackdir(gate, TRACKDIR_X_SW) == SignalState::Green) == open);
+		if (open) {
+			REQUIRE(HasReservedTracks(middle, TRACK_BIT_X));
+			CHECK(GetTrainForReservation(middle, TRACK_X) == fast);
+		}
+		if (medium->tile == TileXY(33, 10)) CHECK(GetTrainForReservation(medium->tile, TRACK_X) == medium);
+	}
+	SECTION("a newly granted path is used on this move") {
+		REQUIRE(TrainController(fast, nullptr, false));
+		CHECK(fast->tile == gate);
+		CHECK(fast->cur_speed == 15);
+		CHECK(GetTrainForReservation(middle, TRACK_X) == fast);
+		CHECK(GetReservedTrackbits(TileXY(33, 10)) == TRACK_BIT_NONE);
+	}
+	SECTION("a block signal cannot be opened by track selection") {
+		SetSignalType(gate, TRACK_X, SignalType::Block);
+		TrainController(fast, nullptr, false);
+		CHECK(fast->tile == approach);
+		CHECK(fast->cur_speed == 0);
+		CHECK(GetSignalStateByTrackdir(gate, TRACKDIR_X_SW) == SignalState::Red);
+	}
+	SECTION("another train owns the next section") {
+		Place(medium, 31, 10);
+		REQUIRE(TryReserveRailTrack(middle, TRACK_X));
+		REQUIRE(GetTrainForReservation(middle, TRACK_X) == medium);
+		TrainController(fast, nullptr, false);
+		CHECK(fast->tile == approach);
+		CHECK(GetTrainForReservation(middle, TRACK_X) == medium);
+		CHECK(GetSignalStateByTrackdir(gate, TRACKDIR_X_SW) == SignalState::Red);
+	}
+	SECTION("an explicit wait still blocks this signal") {
+		auto *program = GetTraceRestrictProgram(MakeTraceRestrictRefId(gate, TRACK_X), true);
+		TraceRestrictSetIsSignalRestrictedBit(gate);
+		TraceRestrictInstructionItem wait{0};
+		wait.SetType(TRIT_WAIT_AT_PBS);
+		program->items.push_back(wait.AsProgramItem());
+		REQUIRE(program->Validate().Succeeded());
+		TrainController(fast, nullptr, false);
+		CHECK(fast->tile == approach);
+		CHECK(fast->flags.Test(VehicleRailFlag::WaitingRestriction));
+		CHECK(GetReservedTrackbits(middle) == TRACK_BIT_NONE);
+	}
+}
+
 TEST_CASE_METHOD(AutomaticYieldFixture, "Automatic yield - ordinary slot associates signals and only lane claims are hidden")
 {
 	REQUIRE(TraceRestrictSlot::GetNumItems() == 4);

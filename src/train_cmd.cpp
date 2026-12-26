@@ -139,7 +139,7 @@ btree::btree_map<SignalSpeedKey, SignalSpeedValue> _signal_speeds;
 static void TryLongReserveChooseTrainTrackFromReservationEnd(Train *v, bool no_reserve_vehicle_tile = false);
 static ChooseTrainTrackResult ChooseTrainTrack(Train *v, TileIndex tile, DiagDirection enterdir, TrackBits tracks, ChooseTrainTrackFlags flags, ChooseTrainTrackLookAheadState lookahead_state = {});
 static bool TrainApproachingLineEnd(Train *moving_front, bool signal, bool reverse);
-static bool TrainCheckIfLineEnds(Train *moving_front, bool reverse = true);
+static bool TrainCheckIfLineEnds(Train *moving_front, bool reverse, bool retry_pbs);
 static bool TrainCanLeaveTile(const Train *moving_front);
 static inline bool CheckCompatibleRail(const Train *v, TileIndex tile, DiagDirection enterdir, bool check_railtype);
 int ReversingDistanceTargetSpeed(const Train *v);
@@ -14959,7 +14959,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 					/* Not inside depot */
 
 					/* Reverse when we are at the end of the track already, do not move to the new position */
-					if (v->IsMovingFront() && !TrainCheckIfLineEnds(v, reverse)) return false;
+					if (v->IsMovingFront() && !TrainCheckIfLineEnds(v, reverse, false)) return false;
 
 					auto vets = VehicleEnterTile(v, gp.new_tile, gp.x, gp.y);
 					if (vets.Test(VehicleEnterTileState::CannotEnter)) {
@@ -15043,9 +15043,17 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 						}
 					}
 
-					/* Check if it's a red signal and that force proceed is not clicked. */
-					const TrackBits red_signals = TrackdirBitsToTrackBits(ts.signals & reachable_trackdirs);
-					if ((red_signals & chosen_track) && consist->force_proceed == TFP_NONE) {
+					/* ChooseTrainTrack can reserve the block and turn its PBS signal green
+					 * during this move. Only re-read that face after a successful grant
+					 * to this train. An existing reservation alone is not permission. */
+					bool red_signal = (TrackdirBitsToTrackBits(ts.signals & reachable_trackdirs) & chosen_track) != TRACK_BIT_NONE;
+					if (red_signal && plain_rail && (result.ctt_flags & CTTRF_RESERVATION_MADE) && !reverse_at_signal &&
+							!consist->flags.Any({VehicleRailFlag::Stuck, VehicleRailFlag::WaitingRestriction}) &&
+							IsValidTrackdir(chosen_td) && HasPbsSignalOnTrackdir(gp.new_tile, chosen_td) && !IsNoEntrySignal(gp.new_tile, result.track) &&
+							HasReservedTracks(gp.new_tile, chosen_track) && GetTrainForReservation(gp.new_tile, result.track) == consist) {
+						red_signal = GetSignalStateByTrackdir(gp.new_tile, chosen_td) == SignalState::Red;
+					}
+					if (red_signal && consist->force_proceed == TFP_NONE) {
 						/* In front of a red signal */
 						Trackdir i = FindFirstTrackdir(trackdirbits);
 						if (buried_anchor != INVALID_TILE) DebugBuriedPortalWait(v, "exit-red-signal", gp.old_tile, gp.new_tile, chosen_td);
@@ -16096,14 +16104,43 @@ static TileIndex TrainApproachingCrossingTile(const Train *moving_front)
 	return tile;
 }
 
+/** A leading train can clear the far signal between the periodic check and
+ * the last pixel. Reuse the usual path request on an unambiguous approach.
+ * Only a passive tail-clearance marker may accompany the signal. */
+static bool RetryClassicPbsApproach(Train *front, TileIndex tile, TrackdirBits reachable)
+{
+	Train *consist = front->Primary();
+	if (_settings_game.vehicle.train_braking_model != TBM_ORIGINAL || _settings_game.pf.path_backoff_interval == 255 ||
+			consist->cur_speed == 0 || consist->force_proceed != TFP_NONE || consist->vehstatus.Test(VehState::Stopped) ||
+			consist->flags.Any({VehicleRailFlag::Reversing, VehicleRailFlag::Stuck, VehicleRailFlag::WaitingRestriction}) ||
+			!IsPlainRailTile(front->tile) || !IsPlainRailTile(tile) || KillFirstBit(reachable) != TRACKDIR_BIT_NONE) return false;
+
+	const Trackdir td = FindFirstTrackdir(reachable);
+	const Track track = TrackdirToTrack(td);
+	if (GetTrackBits(tile) != TrackToTrackBits(track) || !HasPbsSignalOnTrackdir(tile, td) ||
+			HasSignalOnTrackdir(tile, ReverseTrackdir(td)) || IsNoEntrySignal(tile, track) ||
+			GetReservedTrackbits(tile) != TRACK_BIT_NONE || !HasReservedTracks(front->tile, front->track) ||
+			GetTrainForReservation(front->tile, FindFirstTrack(front->track)) != consist) return false;
+	if (IsRestrictedSignal(tile)) {
+		const auto *program = GetExistingTraceRestrictProgram(tile, track);
+		if (program == nullptr || program->items.size() != 1 ||
+				TraceRestrictInstructionItem(program->items.front().base()).GetType() != TRIT_AUTO_YIELD_CLEAR) return false;
+	}
+
+	CheckNextTrainTile(front);
+	return GetSignalStateByTrackdir(tile, td) == SignalState::Green && HasReservedTracks(tile, TrackToTrackBits(track)) &&
+			GetTrainForReservation(tile, track) == consist;
+}
+
 /**
  * Checks for line end. Also, bars crossing at next tile if needed
  *
  * @param moving_front moving vehicle front we are checking
  * @param reverse Set to false to not execute the vehicle reversing. This does not change any other logic.
+ * @param retry_pbs Try once before the movement loop, not again for each pixel.
  * @return true iff we did NOT have to reverse
  */
-static bool TrainCheckIfLineEnds(Train *moving_front, bool reverse)
+static bool TrainCheckIfLineEnds(Train *moving_front, bool reverse, bool retry_pbs)
 {
 	/* First, handle broken down train */
 
@@ -16168,7 +16205,10 @@ static bool TrainCheckIfLineEnds(Train *moving_front, bool reverse)
 	}
 
 	/* approaching red signal */
-	if ((trackdirbits & red_signals) != 0) return TrainApproachingLineEnd(moving_front, true, reverse);
+	if ((trackdirbits & red_signals) != 0) {
+		if (retry_pbs && RetryClassicPbsApproach(moving_front, tile, trackdirbits)) return true;
+		return TrainApproachingLineEnd(moving_front, true, reverse);
+	}
 
 	/* approaching a rail/road crossing? then make it red */
 	if (IsLevelCrossingTile(tile)) MaybeBarCrossingWithSound(tile);
@@ -17105,7 +17145,7 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 		/* A depot launch changes speed before the first whole tile-unit of
 		 * movement. Publish it even when this update moves no pixels. */
 		if (consist->cur_speed == 0 || depot_departure_tick) consist->SetLastSpeed();
-	} else if (!TrainCheckIfLineEnds(moving_front)) {
+	} else if (!TrainCheckIfLineEnds(moving_front, true, true)) {
 		/* Train reversed, discard any further motion, to prevent uncommanded movement in the reverse direction. */
 		j = 0;
 	} else {
