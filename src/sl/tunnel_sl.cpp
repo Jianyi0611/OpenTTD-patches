@@ -16,6 +16,8 @@
 #include "../underground_reservation.h"
 #include "../underground_detector.h"
 #include "../underground_road.h"
+#include "../road.h"
+#include "../signal_func.h"
 #include "../train.h"
 
 #include "saveload.h"
@@ -90,6 +92,9 @@ static const NamedSaveLoad _buried_desc[] = {
 	NSL("style", SLE_CONDVAR_X(BuriedTrack, style, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 7))),
 	NSL("owner", SLE_VAR(BuriedTrack, owner, SLE_UINT8)),
 	NSL("legacy_signal", SLE_CONDVAR_X(BuriedTrack, legacy_signal, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 19))),
+	NSL("platform_bits", SLE_CONDVAR_X(BuriedTrack, platform_bits, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 21))),
+	NSL("depot", SLE_CONDVAR_X(BuriedTrack, depot, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 23))),
+	NSL("depot_facing", SLE_CONDVAR_X(BuriedTrack, depot_facing, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 23))),
 };
 
 static void Save_BTRK()
@@ -116,9 +121,17 @@ static void Load_BTRK()
 		if (track.legacy_signal > max_legacy_signal) SlErrorCorrupt("Invalid legacy buried signal context");
 		for (auto style : track.signal_styles) if (style > MAX_NEW_SIGNAL_STYLES) SlErrorCorrupt("Invalid underground signal style");
 		if ((track.signals & ~allowed) || ((track.one_way | track.semaphore) & ~signalled)) SlErrorCorrupt("Invalid buried signal");
+		if (track.depot != UINT16_MAX) {
+			if (track.depot_facing >= DiagDirection::End || track.facility != UINT16_MAX || track.portal_mouth ||
+					track.uphill != DiagDirection::Invalid || track.signals != 0 ||
+					track.bits != TrackToTrackBits(DiagDirToDiagTrack(track.depot_facing))) SlErrorCorrupt("Invalid buried workshop");
+		} else if (track.depot_facing != DiagDirection::Invalid) {
+			SlErrorCorrupt("Invalid buried workshop facing");
+		}
 		if (track.tile >= Map::Size() || track.level < -16 || track.level > 255 || (track.bits == 0 && track.uphill == DiagDirection::Invalid) || (track.uphill != DiagDirection::Invalid && track.uphill >= DiagDirection::End) || track.bits > 63 ||
 				!_buried_tracks.emplace(std::make_pair(track.level, track.tile), track).second) SlErrorCorrupt("Invalid buried track");
 	}
+	InvalidateBuriedSignalBlocks();
 }
 
 struct SavedPortal { TileIndex tile; uint32_t label; };
@@ -144,6 +157,7 @@ static void Load_UPRT()
 		SlObjectLoadFiltered(&portal, table);
 		if (portal.tile >= Map::Size() || !_unfinished_portals.emplace(portal.tile, portal.label).second) SlErrorCorrupt("Invalid underground portal");
 	}
+	InvalidateBuriedSignalBlocks();
 }
 
 struct SavedGroundCorner { TileIndex tile; int16_t level, height; };
@@ -186,6 +200,16 @@ struct SavedUndergroundPath {
 	TileIndex joined_exit = INVALID_TILE;
 	std::vector<TileIndex> earlier_exits;
 	std::vector<TileIndex> announced_entries;
+	std::vector<uint32_t> shared_steps;
+	std::vector<uint32_t> shared_peers;
+	std::vector<uint8_t> shared_contact_stops;
+	uint8_t suffix_discarded = 0;
+	uint8_t has_couple_contact = 0;
+	uint32_t couple_waiting = 0;
+	uint32_t couple_goal_tile = 0;
+	uint8_t couple_goal_direction = 0;
+	int16_t couple_goal_entry_level = 0;
+	int16_t couple_goal_exit_level = 0;
 };
 static const NamedSaveLoad _underground_path_desc[] = {
 	NSL("announced_entries", SLE_CONDVARVEC_X(SavedUndergroundPath, announced_entries, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 17))),
@@ -197,7 +221,20 @@ static const NamedSaveLoad _underground_path_desc[] = {
 	NSL("entry_levels", SLE_CONDVARVEC_X(SavedUndergroundPath, entry_levels, SLE_INT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 13))),
 	NSL("earlier_exits", SLE_CONDVARVEC_X(SavedUndergroundPath, earlier_exits, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 16))),
 	NSL("joined_exit", SLE_CONDVAR_X(SavedUndergroundPath, joined_exit, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 15))),
+	NSL("shared_steps", SLE_CONDVARVEC_X(SavedUndergroundPath, shared_steps, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 22))),
+	NSL("shared_peers", SLE_CONDVARVEC_X(SavedUndergroundPath, shared_peers, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 22))),
+	NSL("shared_contact_stops", SLE_CONDVARVEC_X(SavedUndergroundPath, shared_contact_stops, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 22))),
+	NSL("suffix_discarded", SLE_CONDVAR_X(SavedUndergroundPath, suffix_discarded, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 24))),
+	NSL("has_couple_contact", SLE_CONDVAR_X(SavedUndergroundPath, has_couple_contact, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 25))),
+	NSL("couple_waiting", SLE_CONDVAR_X(SavedUndergroundPath, couple_waiting, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 25))),
+	NSL("couple_goal_tile", SLE_CONDVAR_X(SavedUndergroundPath, couple_goal_tile, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 25))),
+	NSL("couple_goal_direction", SLE_CONDVAR_X(SavedUndergroundPath, couple_goal_direction, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 25))),
+	NSL("couple_goal_entry_level", SLE_CONDVAR_X(SavedUndergroundPath, couple_goal_entry_level, SLE_INT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 25))),
+	NSL("couple_goal_exit_level", SLE_CONDVAR_X(SavedUndergroundPath, couple_goal_exit_level, SLE_INT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 25))),
 };
+
+/** The geometry and vehicles need not precede this chunk in the file. */
+static std::optional<std::vector<UndergroundReservations::SavedClaim>> _loaded_underground_paths;
 
 static void Save_UGRS()
 {
@@ -209,12 +246,29 @@ static void Save_UGRS()
 		record.joined_exit = claim.joined_exit;
 		record.earlier_exits = claim.earlier_exits;
 		record.announced_entries = claim.announced_entries;
+		record.suffix_discarded = claim.suffix_discarded ? 1 : 0;
+		UndergroundReservations::SavedCoupleContact contact{};
+		if (SlXvIsFeaturePresent(XSLFI_UNDERGROUND_RAIL, 25) && _underground_reservations.GetSavedCoupleContact(owner, contact)) {
+			record.has_couple_contact = 1;
+			record.couple_waiting = contact.waiting.base();
+			record.couple_goal_tile = contact.goal.tile.base();
+			record.couple_goal_direction = contact.goal.direction;
+			record.couple_goal_entry_level = contact.goal.entry_level;
+			record.couple_goal_exit_level = contact.goal.exit_level;
+		}
 		record.levels.push_back(claim.route.front().entry_level);
 		for (const auto &piece : claim.route) {
 			record.tiles.push_back(piece.tile);
 			record.directions.push_back(piece.direction);
 			record.levels.push_back(piece.exit_level);
 			if (SlXvIsFeaturePresent(XSLFI_UNDERGROUND_RAIL, 13)) record.entry_levels.push_back(piece.entry_level);
+		}
+		if (SlXvIsFeaturePresent(XSLFI_UNDERGROUND_RAIL, 22)) {
+			for (const auto &share : _underground_reservations.GetSavedShares(owner)) {
+				record.shared_steps.push_back(static_cast<uint32_t>(share.step));
+				record.shared_peers.push_back(share.peer.base());
+				record.shared_contact_stops.push_back(share.contact_stop);
+			}
 		}
 		SlSetArrayIndex(owner);
 		SlObjectSaveFiltered(&record, table);
@@ -223,16 +277,25 @@ static void Save_UGRS()
 
 static void Load_UGRS()
 {
+	if (_loaded_underground_paths.has_value()) SlErrorCorrupt("Duplicate underground reservation chunk");
 	auto table = SlTableHeaderOrRiff(_underground_path_desc);
+	const bool separate_levels = SlXvIsFeaturePresent(XSLFI_UNDERGROUND_RAIL, 13);
+	std::vector<UndergroundReservations::SavedClaim> paths;
 	int index;
 	while ((index = SlIterateArray()) != -1) {
 		SavedUndergroundPath record{};
 		SlObjectLoadFiltered(&record, table);
-		const bool separate_levels = SlXvIsFeaturePresent(XSLFI_UNDERGROUND_RAIL, 13);
-		if (record.first >= record.tiles.size() || record.directions.size() != record.tiles.size() ||
-				record.levels.size() != record.tiles.size() + 1 || (separate_levels && record.entry_levels.size() != record.tiles.size())) SlErrorCorrupt("Invalid underground reservation sizes");
-		std::vector<UndergroundRouteStep> route;
-		for (size_t i = 0; i < record.tiles.size(); ++i) {
+		const size_t count = record.tiles.size();
+		const size_t end = SlXvIsFeaturePresent(XSLFI_UNDERGROUND_RAIL, 6) ? record.end : count;
+		if (record.first >= end || end > count || record.directions.size() != count || record.levels.size() != count + 1 ||
+				(separate_levels && record.entry_levels.size() != count) || record.shared_steps.size() != record.shared_peers.size() ||
+				record.shared_steps.size() != record.shared_contact_stops.size() || record.shared_steps.size() > end - record.first) {
+			SlErrorCorrupt("Invalid underground reservation sizes");
+		}
+		UndergroundReservations::SavedClaim path{VehicleID(index), {}, record.first, end, record.joined_exit,
+				std::move(record.earlier_exits), std::move(record.announced_entries)};
+		path.route.reserve(count);
+		for (size_t i = 0; i < count; ++i) {
 			const auto tile = record.tiles[i];
 			const auto td = static_cast<Trackdir>(record.directions[i]);
 			const auto z = separate_levels ? record.entry_levels[i] : record.levels[i];
@@ -240,58 +303,79 @@ static void Load_UGRS()
 			if (tile >= Map::Size() || !IsValidTrackdir(td) || std::min(z, next_z) < -16 ||
 					std::max(z, next_z) > 255 || std::abs(next_z - z) > 1) SlErrorCorrupt("Invalid underground reservation step");
 			const UndergroundRouteStep step{tile, td, z, next_z};
-			if (!separate_levels && !route.empty() && !step.Continues(route.back())) SlErrorCorrupt("Disconnected underground reservation");
-			route.push_back(step);
+			if (!separate_levels && !path.route.empty() && !step.Continues(path.route.back())) SlErrorCorrupt("Disconnected underground reservation");
+			path.route.push_back(step);
 		}
-		if (!_underground_reservations.Restore(VehicleID(index), route, record.first, SlXvIsFeaturePresent(XSLFI_UNDERGROUND_RAIL, 6) ? record.end : route.size())) SlErrorCorrupt("Conflicting underground reservations");
-		for (auto tile : record.earlier_exits) {
-			if (record.joined_exit == INVALID_TILE || tile == record.joined_exit || tile == INVALID_TILE ||
-					std::none_of(route.begin() + record.first, route.begin() + record.end, [tile](const auto &step) { return step.tile == tile; }) ||
-					_underground_reservations.Claims().at(VehicleID(index)).HasJoinedExit(tile)) SlErrorCorrupt("Invalid earlier underground exit");
-			_underground_reservations.SetJoinedExit(VehicleID(index), tile);
+		for (size_t i = 0; i < record.shared_steps.size(); ++i) {
+			if (record.shared_contact_stops[i] > 1) SlErrorCorrupt("Invalid underground contact flag");
+			path.shared.push_back({record.shared_steps[i], VehicleID(record.shared_peers[i]), record.shared_contact_stops[i] != 0});
 		}
-		for (auto tile : record.announced_entries) {
-			const auto &claim = _underground_reservations.Claims().at(VehicleID(index));
-			if (std::none_of(route.begin() + claim.first, route.begin() + claim.end, [tile](const auto &step) { return step.tile == tile; }) ||
-					std::ranges::find(claim.announced_entries, tile) != claim.announced_entries.end()) SlErrorCorrupt("Invalid underground entrance detector");
-			_underground_reservations.MarkEntryAnnounced(VehicleID(index), tile);
+		if (record.suffix_discarded > 1) SlErrorCorrupt("Invalid underground suffix flag");
+		path.suffix_discarded = record.suffix_discarded != 0;
+		if (SlXvIsFeaturePresent(XSLFI_UNDERGROUND_RAIL, 25)) {
+			if (record.has_couple_contact > 1) SlErrorCorrupt("Invalid underground coupling contact flag");
+			if (record.has_couple_contact != 0) {
+				const auto td = static_cast<Trackdir>(record.couple_goal_direction);
+				if (!IsValidTrackdir(td) || record.couple_goal_tile >= Map::Size() ||
+						std::min(record.couple_goal_entry_level, record.couple_goal_exit_level) < -16 ||
+						std::max(record.couple_goal_entry_level, record.couple_goal_exit_level) > 255 ||
+						std::abs(record.couple_goal_exit_level - record.couple_goal_entry_level) > 1) {
+					SlErrorCorrupt("Invalid underground coupling contact goal");
+				}
+				path.couple_contact = UndergroundReservations::SavedCoupleContact{
+						VehicleID(record.couple_waiting),
+						UndergroundRouteStep{TileIndex{record.couple_goal_tile}, td, record.couple_goal_entry_level, record.couple_goal_exit_level}};
+			}
 		}
-		if (record.joined_exit != INVALID_TILE) {
-			const auto end = route.begin() + record.end;
-			if (std::none_of(route.begin() + record.first, end, [&](const auto &step) { return step.tile == record.joined_exit; })) SlErrorCorrupt("Invalid joined underground exit");
-			_underground_reservations.SetJoinedExit(VehicleID(index), record.joined_exit);
-		}
+		paths.push_back(std::move(path));
 	}
+	_loaded_underground_paths = std::move(paths);
 }
 
-static void ValidateUndergroundReservationOwners()
+static void CommitUndergroundReservationLoad()
 {
-	const auto &claims = _underground_reservations.Claims();
-	for (auto it = claims.begin(); it != claims.end();) {
-		const auto &[owner, claim] = *it++;
+	if (!_loaded_underground_paths.has_value()) return;
+	auto paths = std::move(*_loaded_underground_paths);
+	_loaded_underground_paths.reset();
+	std::vector<VehicleID> obsolete;
+	for (const auto &claim : paths) {
+		const auto owner = claim.owner;
+		const auto reserved = std::span(claim.route).subspan(claim.first, claim.end - claim.first);
 		if (!Train::IsValidID(owner)) {
 			/* Older saves could retain a deleted train's claim. A train
 			 * physically on this rail must still be kept protected. Only
 			 * the saved positions are available before pointer fixups. */
+			if (!claim.shared.empty()) SlErrorCorrupt("Missing owner for shared underground reservation");
 			for (const auto *part : Train::Iterate()) {
 				if (!part->vehstatus.Test(VehState::Hidden) || !(part->track & TRACK_BIT_MASK)) continue;
 				const auto tile = TileVirtXY(part->x_pos, part->y_pos);
-				if (std::any_of(claim.route.begin() + claim.first, claim.route.begin() + claim.end, [&](const auto &piece) {
+				if (std::ranges::any_of(reserved, [&](const auto &piece) {
 					return piece.MatchesPosition(tile, part->z_pos) && (part->track & TrackToTrackBits(TrackdirToTrack(piece.direction)));
 				})) SlErrorCorrupt("Missing owner for occupied underground reservation");
 			}
-			Debug(sl, 0, "Released unoccupied underground reservation without a train owner: {}", owner);
-			_underground_reservations.ReleaseThrough(owner, claim.route.size());
+			obsolete.push_back(owner);
 			continue;
 		}
+		if (!claim.shared.empty() && !Train::Get(owner)->IsPrimaryVehicle()) SlErrorCorrupt("Non-primary owner for shared underground reservation");
+
 		/* The portal registry is loaded after the reservation chunk. Check
-		 * live section boundaries here, after both have been restored. */
-		for (auto tile : claim.earlier_exits) {
-			if (std::none_of(claim.route.begin() + claim.first, claim.route.begin() + claim.end,
-					[tile](const auto &piece) { return piece.tile == tile && IsBuriedPortalExit(piece); })) SlErrorCorrupt("Invalid earlier underground portal");
+		 * live boundaries only after both have been read. */
+		const auto has_exit = [&](TileIndex tile) {
+			return std::ranges::any_of(reserved, [=](const auto &piece) { return piece.tile == tile && IsBuriedPortalExit(piece); });
+		};
+		std::set<TileIndex> exits;
+		for (TileIndex tile : claim.earlier_exits) {
+			if (claim.joined_exit == INVALID_TILE || tile == claim.joined_exit || !has_exit(tile) || !exits.insert(tile).second) {
+				SlErrorCorrupt("Invalid earlier underground portal");
+			}
 		}
-		if (claim.joined_exit != INVALID_TILE && std::none_of(claim.route.begin() + claim.first, claim.route.begin() + claim.end,
-				[&](const auto &piece) { return piece.tile == claim.joined_exit && IsBuriedPortalExit(piece); })) SlErrorCorrupt("Invalid joined underground portal");
+		if (claim.joined_exit != INVALID_TILE && !has_exit(claim.joined_exit)) SlErrorCorrupt("Invalid joined underground portal");
+		std::set<TileIndex> entrances;
+		for (TileIndex tile : claim.announced_entries) {
+			if (!entrances.insert(tile).second || !std::ranges::any_of(reserved, [=](const auto &piece) {
+				return piece.tile == tile && IsBuriedPortal(piece) && !IsBuriedPortalExit(piece);
+			})) SlErrorCorrupt("Invalid underground entrance detector");
+		}
 		for (size_t i = claim.first + 1; i < claim.route.size(); ++i) {
 			const auto &previous = claim.route[i - 1];
 			const auto &entry = claim.route[i];
@@ -302,11 +386,19 @@ static void ValidateUndergroundReservationOwners()
 			}
 		}
 	}
+	UndergroundReservations validated;
+	if (!validated.RestoreBatch(std::move(paths))) SlErrorCorrupt("Conflicting underground reservations");
+	for (const auto owner : obsolete) {
+		Debug(sl, 0, "Released unoccupied underground reservation without a train owner: {}", owner);
+		validated.ReleaseThrough(owner, validated.Claims().at(owner).route.size());
+	}
+	_underground_reservations = std::move(validated);
 }
 
 static ChunkSaveLoadSpecialOpResult Special_UGRS(uint32_t, ChunkSaveLoadSpecialOp op)
 {
-	if (op == CSLSO_PRE_PTRS) ValidateUndergroundReservationOwners();
+	if (op == CSLSO_PRE_PTRS) CommitUndergroundReservationLoad();
+	if (op == CSLSO_PRE_NULL_PTRS) _loaded_underground_paths.reset();
 	if (op == CSLSO_SHOULD_SAVE_CHUNK && _underground_reservations.Claims().empty()) return CSLSOR_DONT_SAVE_CHUNK;
 	return CSLSOR_NONE;
 }
@@ -393,14 +485,18 @@ static const NamedSaveLoad _buried_road_desc[] = {
 	NSL("bits", SLE_VAR(BuriedRoad, bits, SLE_UINT8)),
 	NSL("owner", SLE_VAR(BuriedRoad, owner, SLE_UINT8)),
 	NSL("roadtype", SLE_VAR(BuriedRoad, roadtype, SLE_UINT8)),
+	NSL("one_way", SLE_CONDVAR_X(BuriedRoad, one_way, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_ROAD, 3))),
 	NSL("uphill", SLE_VAR(BuriedRoad, uphill, SLE_UINT8)),
 	NSL("facility", SLE_VAR(BuriedRoad, facility, SLE_UINT16)),
 	NSL("stop", SLE_VAR(BuriedRoad, stop, SLE_UINT16)),
 	NSL("stop_kind", SLE_VAR(BuriedRoad, stop_kind, SLE_UINT8)),
 	NSL("stop_type", SLE_VAR(BuriedRoad, stop_type, SLE_UINT8)),
+	NSL("stop_specindex", SLE_CONDVAR_X(BuriedRoad, stop_specindex, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_ROAD, 2))),
 	NSL("stop_axis", SLE_VAR(BuriedRoad, stop_axis, SLE_UINT8)),
 	NSL("bay_dir", SLE_VAR(BuriedRoad, bay_dir, SLE_UINT8)),
 	NSL("portal_mouth", SLE_VAR(BuriedRoad, portal_mouth, SLE_BOOL)),
+	NSL("depot", SLE_CONDVAR_X(BuriedRoad, depot, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_ROAD, 4))),
+	NSL("depot_facing", SLE_CONDVAR_X(BuriedRoad, depot_facing, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_ROAD, 4))),
 };
 
 static void Save_BRSR()
@@ -419,11 +515,20 @@ static void Load_BRSR()
 	while (SlIterateArray() != -1) {
 		BuriedRoad road{};
 		SlObjectLoadFiltered(&road, table);
-		if (road.tile >= Map::Size() || road.level < -16 || road.level > 255 || road.bits > 15 ||
+		if (road.tile >= Map::Size() || road.level < -16 || road.level > 255 || road.bits > 15 || road.one_way.base() > DRD_BOTH.base() ||
 				(road.uphill != DiagDirection::Invalid && road.uphill >= DiagDirection::End) ||
 				road.stop_kind > 2 ||
-				(road.bay_dir != DiagDirection::Invalid && road.bay_dir >= DiagDirection::End) ||
-				!_buried_roads.emplace(std::make_pair(road.level, road.tile), road).second) SlErrorCorrupt("Invalid buried road");
+				(road.bay_dir != DiagDirection::Invalid && road.bay_dir >= DiagDirection::End)) SlErrorCorrupt("Invalid buried road");
+		if (road.depot != UINT16_MAX) {
+			if (road.depot_facing >= DiagDirection::End || road.facility != UINT16_MAX || road.stop != UINT16_MAX ||
+					road.stop_kind != 0 || road.uphill != DiagDirection::Invalid || road.portal_mouth ||
+					road.one_way.Any() || road.roadtype >= ROADTYPE_END ||
+					RoadTypeIsTram(static_cast<RoadType>(road.roadtype)) ||
+					road.bits != (DiagDirToAxis(road.depot_facing) == Axis::X ? ROAD_X.base() : ROAD_Y.base())) SlErrorCorrupt("Invalid buried road depot");
+		} else if (road.depot_facing != DiagDirection::Invalid) {
+			SlErrorCorrupt("Invalid buried road depot facing");
+		}
+		if (!_buried_roads.emplace(std::make_pair(road.level, road.tile), road).second) SlErrorCorrupt("Invalid buried road");
 	}
 }
 

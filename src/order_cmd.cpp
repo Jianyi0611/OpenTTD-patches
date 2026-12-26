@@ -27,12 +27,15 @@
 #include "timetable.h"
 #include "station_base.h"
 #include "station_map.h"
+#include "rail_platform_geometry.h"
 #include "station_func.h"
 #include "map_func.h"
 #include "cargotype.h"
 #include "vehicle_func.h"
 #include "vehicle_type.h"
 #include "depot_base.h"
+#include "buried_rail_depot.h"
+#include "underground_road.h"
 #include "core/bitmath_func.hpp"
 #include "core/container_func.hpp"
 #include "core/pool_func.hpp"
@@ -90,7 +93,7 @@ const Depot *GetOrderHangar(const Order &o)
 	/* Compatibility with an order that stored the hangar depot index instead, e.g. an
 	 * aircraft saved in the middle of an automatic servicing order. */
 	const Depot *depot = Depot::GetIfValid(o.GetDestination().ToDepotID());
-	if (depot != nullptr && IsAirportTile(depot->xy)) return depot;
+	if (depot != nullptr && !depot->IsBuried() && IsAirportTile(depot->xy)) return depot;
 
 	return nullptr;
 }
@@ -150,7 +153,10 @@ void IntialiseOrderDestinationRefcountMap()
 {
 	ClearOrderDestinationRefcountMap();
 	std::set<std::tuple<OrderListID, Owner, VehicleType>> counted;
-	for (const Vehicle *v : Vehicle::IterateFrontOnly()) {
+	for (const Vehicle *head : Vehicle::IterateFrontOnly()) {
+		/* A train's physical head can be a wagon ahead of its order owner.
+		 * Count the same list that FreeChain will later unregister. */
+		const Vehicle *v = head->type == VehicleType::Train ? head->Primary() : head;
 		if (v->orders == nullptr || !counted.emplace(v->orders->index, v->owner, v->type).second) continue;
 		for (const Order *order : v->Orders()) {
 			if (order->IsType(OT_GOTO_STATION) || order->IsType(OT_GOTO_WAYPOINT) || order->IsType(OT_IMPLICIT)) {
@@ -252,29 +258,10 @@ void Order::MakeGoToDepot(DestinationID destination, OrderDepotTypeFlags order, 
  * Makes this order a Go To Waypoint order.
  * @param destination the waypoint to go to.
  */
-void Order::RouteToBuriedDepot(StationID facility)
-{
-	assert(this->IsType(OT_GOTO_DEPOT));
-	this->SetXDataHigh(this->flags);
-	this->MakeGoToWaypoint(facility);
-	this->SetWaypointFlags({OrderWaypointFlag::Stop, OrderWaypointFlag::DepotVisit});
-}
-
-void Order::RestoreDepotVisit()
-{
-	assert(this->IsBuriedDepotVisit());
-	const auto depot_flags = this->GetXDataHigh();
-	this->type = OT_GOTO_DEPOT;
-	this->flags = depot_flags;
-	this->SetXDataHigh(0);
-	this->dest = DepotID::Invalid();
-}
-
 void Order::MakeGoToWaypoint(StationID destination)
 {
 	this->type = OT_GOTO_WAYPOINT;
 	this->flags = 0;
-	if (IsUndergroundMaintenanceDepot(destination)) this->SetWaypointFlags(OrderWaypointFlag::Stop);
 	this->dest = destination;
 }
 
@@ -2177,25 +2164,41 @@ static CommandCost PreInsertOrderCheck(Vehicle *v, const Order &new_order, CmdIn
 					const Depot *dp = Depot::GetIfValid(new_order.GetDestination().ToDepotID());
 
 					if (dp == nullptr) return CMD_ERROR;
+					if (dp->IsBuried()) {
+						if (v->type == VehicleType::Train) {
+							if (GetOrderedBuriedRailDepot(new_order) == nullptr ||
+									!IsInfraUsageAllowed(v->type, v->owner, GetDepotOwner(*dp))) return CMD_ERROR;
+						} else if (v->type == VehicleType::Road) {
+							if (GetOrderedBuriedRoadDepot(new_order) != dp) return CMD_ERROR;
+							const auto road = _buried_roads.find({dp->buried_level, dp->xy});
+							if (road == _buried_roads.end() || !road->second.IsDepot() || road->second.depot != dp->index.base() ||
+									road->second.roadtype >= ROADTYPE_END) return CMD_ERROR;
+							const RoadType rt = static_cast<RoadType>(road->second.roadtype);
+							if (!RoadVehicle::From(v)->compatible_roadtypes.Test(rt) ||
+									!IsInfraUsageAllowed(VehicleType::Road, v->owner, GetDepotOwner(*dp))) return CMD_ERROR;
+						} else {
+							return CMD_ERROR;
+						}
+					} else {
+						CommandCost ret = CheckInfraUsageAllowed(v->type, GetTileOwner(dp->xy), dp->xy);
+						if (ret.Failed()) return ret;
 
-					CommandCost ret = CheckInfraUsageAllowed(v->type, GetTileOwner(dp->xy), dp->xy);
-					if (ret.Failed()) return ret;
+						switch (v->type) {
+							case VehicleType::Train:
+								if (!IsRailDepotTile(dp->xy)) return CMD_ERROR;
+								break;
 
-					switch (v->type) {
-						case VehicleType::Train:
-							if (!IsRailDepotTile(dp->xy)) return CMD_ERROR;
-							break;
+							case VehicleType::Road:
+								if (!IsRoadDepotTile(dp->xy)) return CMD_ERROR;
+								if ((GetPresentRoadTypes(dp->xy) & RoadVehicle::From(v)->compatible_roadtypes).None()) return CMD_ERROR;
+								break;
 
-						case VehicleType::Road:
-							if (!IsRoadDepotTile(dp->xy)) return CMD_ERROR;
-							if ((GetPresentRoadTypes(dp->xy) & RoadVehicle::From(v)->compatible_roadtypes).None()) return CMD_ERROR;
-							break;
+							case VehicleType::Ship:
+								if (!IsShipDepotTile(dp->xy)) return CMD_ERROR;
+								break;
 
-						case VehicleType::Ship:
-							if (!IsShipDepotTile(dp->xy)) return CMD_ERROR;
-							break;
-
-						default: return CMD_ERROR;
+							default: return CMD_ERROR;
+						}
 					}
 				}
 			}
@@ -2766,8 +2769,9 @@ CommandCost CmdSkipToOrder(DoCommandFlags flags, VehicleID veh_id, VehicleOrderI
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		const OrderListID selected_list = v->orders->index;
-		CancelSkippedPassengerCalls(*v, sel_ord);
-		if (v->current_order.IsAnyLoadingType()) v->LeaveStation();
+		const bool was_loading = v->current_order.IsAnyLoadingType();
+		if (was_loading) v->LeaveStation();
+		CancelSkippedPassengerCalls(*v, sel_ord, was_loading);
 		if (v->current_order.IsType(OT_WAITING)) v->HandleWaiting(true);
 
 		if (v->type == VehicleType::Train) {
@@ -3911,7 +3915,6 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 			break;
 
 		case MOF_WAYPOINT_FLAGS:
-			if (IsUndergroundMaintenanceDepot(order->GetDestination().ToStationID()) && data != OrderWaypointFlags{OrderWaypointFlag::Stop}.base()) return CMD_ERROR;
 			if (data != (data & OrderWaypointFlags{OrderWaypointFlag::Reverse, OrderWaypointFlag::Stop}.base())) return CMD_ERROR;
 			if (data == OrderWaypointFlags{OrderWaypointFlag::Reverse, OrderWaypointFlag::Stop}.base()) return CMD_ERROR;
 			break;
@@ -5580,6 +5583,9 @@ static void RemoveOrderDestinations(Match match, StationID removed_station = Sta
 	if (any_changed) {
 		InvalidateStandaloneOrderListWindows(); // Also invalidates the destination refcount cache.
 		InvalidateWindowClassesData(WindowClass::DepartureBoard);
+		/* Orders now reference a different destination set: every cached route
+		 * and forecast must be rebuilt, whatever the command type was. */
+		PassengerServices::InvalidateStructure();
 	}
 }
 
@@ -5978,23 +5984,20 @@ static uint16_t GetFreeStationPlatforms(StationID st_id)
 	assert(Station::IsValidID(st_id));
 	const Station *st = Station::Get(st_id);
 	if (!st->facilities.Test(StationFacility::Train)) return 0;
-	bool is_free;
-	TileIndex t2;
 	uint16_t counter = 0;
-	for (TileIndex t1 : st->train_station) {
-		if (st->TileBelongsToRailStation(t1)) {
-			/* We only proceed if this tile is a track tile and the north(-east/-west) end of the platform */
-			if (IsCompatibleTrainStationTile(t1 + TileOffsByDiagDir(GetRailStationAxis(t1) == Axis::X ? DiagDirection::NE : DiagDirection::NW), t1) || IsStationTileBlocked(t1)) continue;
-			is_free = true;
-			t2 = t1;
-			do {
-				if (GetStationReservationTrackBits(t2)) {
-					is_free = false;
+	for (TileIndex tile : st->train_station) {
+		if (!st->TileBelongsToRailStation(tile)) continue;
+		for (Track track : SetTrackBitIterator(GetRailStationPlatformBits(tile))) {
+			const RailPlatformPosition start{tile, TrackToTrackdir(track)};
+			if (start.Reverse().Next().IsContinuationOf(start)) continue;
+			auto p = start;
+			while (!HasBit(GetStationReservationTrackBits(p.tile), p.GetTrack())) {
+				p = p.Next();
+				if (!p.IsContinuationOf(start)) {
+					++counter;
 					break;
 				}
-				t2 += TileOffsByDiagDir(GetRailStationAxis(t1) == Axis::X ? DiagDirection::SW : DiagDirection::SE);
-			} while (IsCompatibleTrainStationTile(t2, t1));
-			if (is_free) counter++;
+			}
 		}
 	}
 	return counter;
@@ -6697,8 +6700,14 @@ bool UpdateOrderDest(Vehicle *v, const Order *order, int conditional_depth, bool
 					if (pbs_look_ahead && closest_depot.reverse) return false;
 
 					/* Set the order's destination first: SetDestTile derives the target airport from it. */
-					if (closest_depot.buried) v->current_order.RouteToBuriedDepot(closest_depot.destination.ToStationID());
-					else v->current_order.SetDestination(closest_depot.destination);
+					v->current_order.SetDestination(closest_depot.destination);
+					/* Pin only the active leg. The timetable keeps its nearest-depot order. */
+					if (v->type == VehicleType::Train || v->type == VehicleType::Road) {
+						const Depot *closest = Depot::GetIfValid(closest_depot.destination.ToDepotID());
+						if (closest != nullptr && closest->IsBuried()) {
+							v->current_order.SetDepotActionType(v->current_order.GetDepotActionType() & ~ODATFB_NEAREST_DEPOT);
+						}
+					}
 					v->SetDestTile(closest_depot.location);
 
 					/* If there is no depot in front, reverse automatically (trains only) */
@@ -6923,6 +6932,25 @@ bool UpdateOrderDest(Vehicle *v, const Order *order, int conditional_depth, bool
 	return UpdateOrderDest(v, order, conditional_depth + 1, pbs_look_ahead);
 }
 
+/** A schedule can select a reversing waypoint while the nose is already on it. */
+static bool ArmBuriedWaypointAtCurrentPosition(Vehicle *v)
+{
+	if (v->type != VehicleType::Train || !v->current_order.IsType(OT_GOTO_WAYPOINT) ||
+			!v->current_order.GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) return false;
+	Train *train = Train::From(v);
+	if (train->reverse_distance != 0) return false;
+	const Train *front = train->GetMovingFront();
+	const auto step = GetTrainBuriedPosition(front);
+	const auto waypoint = v->current_order.GetDestination().ToStationID();
+	if (!step.has_value()) return false;
+	const auto platform = GetBuriedPlatformPosition(*step, waypoint.base());
+	if (!platform.has_value()) return false;
+
+	const int overhang = (front->gcache.cached_veh_length + !front->IsDrivingBackwards()) / 2;
+	const int clearance = std::clamp(GetTileMarginInFrontOfTrain(front) + overhang + 1, 1, int(platform->PieceLength()));
+	return HandleRailWaypointEntry(train, waypoint, clearance);
+}
+
 /**
  * Handle the orders of a vehicle and determine the next place
  * to go to if needed.
@@ -6932,10 +6960,6 @@ bool UpdateOrderDest(Vehicle *v, const Order *order, int conditional_depth, bool
  */
 bool ProcessOrders(Vehicle *v)
 {
-	if (v->current_order.IsBuriedDepotVisit()) {
-		if (IsUndergroundMaintenanceDepot(v->current_order.GetDestination().ToStationID())) return false;
-		v->current_order.MakeDummy();
-	}
 	switch (v->current_order.GetType()) {
 		case OT_GOTO_DEPOT:
 			/* Let a depot order in the orderlist interrupt. */
@@ -6967,6 +6991,7 @@ bool ProcessOrders(Vehicle *v)
 	 */
 	bool may_reverse = v->current_order.IsType(OT_NOTHING) || v->current_order.IsType(OT_GOTO_COUPLE) || v->current_order.IsType(OT_WAIT_COUPLE);
 	Vehicle *moving_front = v->GetMovingFront();
+	if (ArmBuriedWaypointAtCurrentPosition(v)) return false;
 	/* A selected early couple checkpoint must hold before a via order advances.
 	 * ProcessOrders also runs from path reservation, outside TrainLocoHandler. */
 	if (v->type == VehicleType::Train && (v->current_order.IsType(OT_GOTO_WAYPOINT) ||
@@ -6984,16 +7009,14 @@ bool ProcessOrders(Vehicle *v)
 			(v->current_order.IsType(OT_GOTO_WAYPOINT) && ((!v->current_order.IsWaitTimetabled() && !v->current_order.GetWaypointFlags().Test(OrderWaypointFlag::Stop)) || v->type != VehicleType::Train))) &&
 			([&]() {
 				const auto id = v->current_order.GetDestination().ToStationID();
-				if (IsTileType(moving_front->tile, TileType::Station) && GetStationIndex(moving_front->tile) == id) return true;
 				if (v->type == VehicleType::Train) {
-					const auto *wp = GetTrainBridgeWaypoint(Train::From(moving_front));
+					const auto *part = Train::From(moving_front);
+					if (const auto step = GetTrainBuriedPosition(part); step.has_value()) return GetBuriedPlatformPosition(*step, id.base()).has_value();
+					const auto *wp = GetTrainBridgeWaypoint(part);
 					if (wp != nullptr && wp->index == id) return true;
 				}
-				const auto *st = BaseStation::GetIfValid(id);
-				if (v->type != VehicleType::Train || !moving_front->vehstatus.Test(VehState::Hidden) || st == nullptr || st->buried_level == INT16_MIN ||
-						moving_front->z_pos % int(TILE_HEIGHT) != 0) return false;
-				const auto it = _buried_tracks.find({moving_front->z_pos / int(TILE_HEIGHT), TileVirtXY(moving_front->x_pos, moving_front->y_pos)});
-				return it != _buried_tracks.end() && it->second.facility == id.base();
+				return IsTileType(moving_front->tile, TileType::Station) && GetStationIndex(moving_front->tile) == id &&
+						(v->type != VehicleType::Train || RailPlatformPosition{moving_front->tile, moving_front->GetVehicleTrackdir()}.IsPlatform());
 			})()) {
 		v->DeleteUnreachedImplicitOrders();
 		/* We set the last visited station here because we do not want
@@ -7084,7 +7107,9 @@ bool ProcessOrders(Vehicle *v)
 			break;
 	}
 
-	return UpdateOrderDest(v, order) && may_reverse;
+	const bool has_destination = UpdateOrderDest(v, order);
+	if (ArmBuriedWaypointAtCurrentPosition(v)) return false;
+	return has_destination && may_reverse;
 }
 
 bool Order::UseOccupancyValueForAverage() const

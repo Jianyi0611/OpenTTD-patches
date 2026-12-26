@@ -53,6 +53,8 @@ enum class VehicleRailFlag : uint8_t {
 	CoupleCheckReversePending = 24, ///< Wait for a selected early couple target only after a waypoint reversal completes.
 	CoupleCheckReservationReleased = 25, ///< Forward reservation has already been released for an early couple checkpoint.
 	CoupleDirectionChecked    = 26, ///< The current partner's direction has been checked after it was claimed.
+	OnBuriedTrack             = 27, ///< This part is on layered rail, independent of its consist's route claim.
+	ShelteredInBuriedDepot    = 28, ///< Hidden in a buried depot, even without an approach or departure claim.
 };
 using VehicleRailFlags = EnumBitSet<VehicleRailFlag, uint32_t>;
 
@@ -121,8 +123,8 @@ void GetTrainSpriteSize(EngineID engine, uint &width, uint &height, int &xoffs, 
 bool TrainFitStation(const Train *v);
 StationID GetTrainCouplingStation(const Train *v);
 void TrainMoveToPosition(Train *v, int x, int y);
-bool IsCoupleArrangementValid(Train *moving, Train *waiting, Train *waiting_contact = nullptr);
-bool HandleTrainCouplingContact(Train *moving_contact, Train *waiting_contact);
+void TrainMoveToPosition(Train *v, int x, int y, Trackdir facing);
+bool IsCoupleArrangementValid(Train *v_phys, Train *u_phys);
 bool IsDecoupledPartBehindDeparture(const Train *consist, const Train *part);
 
 /** First rule which rejects a train as a coupling candidate. */
@@ -167,6 +169,11 @@ Train *ValidateCoupleCandidate(const Train *moving, Train *waiting_first, TileIn
 		bool respect_claim = true, uint32_t claim_cost = 0, const Order *criteria = nullptr);
 Train *ResolveCoupleTargetStation(const Train *moving, TileIndex tile, Trackdir td,
 		bool respect_claim = true, uint32_t claim_cost = 0, const Order *criteria = nullptr, const Train *only_target = nullptr);
+Train *ResolveCoupleTargetBuried(const Train *moving, TileIndex entrance, bool respect_claim = true,
+		uint32_t claim_cost = 0, const Order *criteria = nullptr, const Train *only_target = nullptr);
+Train *ResolveCoupleTargetBridge(const Train *moving, TileIndex tile, Trackdir td, bool respect_claim = true,
+		uint32_t claim_cost = 0, const Order *criteria = nullptr, const Train *only_target = nullptr);
+bool IsCoupleTargetBuried(const Train *moving);
 void ClaimCoupleTarget(Train *moving, Train *carrier, uint32_t claim_cost);
 const Train *GetCoupleClaimant(const Train *carrier);
 Train *GetDecoupleVehicleForCount(Train *v, uint num_keep);
@@ -225,12 +232,16 @@ struct TrainCache {
 struct Train final : public GroundVehicle<Train, VehicleType::Train> {
 	TrackBits track{}; ///< On which track the train currently is.
 	VehicleRailFlags flags{};
+	std::unique_ptr<TrainReservationLookAhead> lookahead{};
+	uint16_t reverse_distance = 0;
+	uint16_t speed_restriction = 0;
+	uint16_t signal_speed_restriction = 0;
+	uint16_t crash_anim_pos = 0; ///< Crash animation counter, also used for realistic braking train brake overheating
 	TrainCache tcache{};
 
 	/** Link between the two ends of a multiheaded engine. */
 	Train *other_multiheaded_part = nullptr;
 
-	std::unique_ptr<TrainReservationLookAhead> lookahead{};
 	std::vector<uint32_t> early_route; ///< Saved native multi-outlet route decision; never a PBS reservation.
 	uint16_t early_route_area = UINT16_MAX; ///< Active detector context survives plan invalidation until actual tail-clear/cancellation.
 
@@ -254,13 +265,9 @@ struct Train final : public GroundVehicle<Train, VehicleType::Train> {
 	 * can reserve up to the contact point with the regular reservation
 	 * machinery. Kept on the consist Primary. */
 	bool couple_body_hold = false;
-	TraceRestrictSlotID wait_couple_acquired_slot = TraceRestrictSlotID::Invalid(); ///< Only a membership newly acquired by this waiting order; saved in CPLM.
-	/* Transient state (not saved): the player manually ordered this train to
-	 * a depot and we are pathfinding for the nearest depot before the order
-	 * is set, so the depot-impassability rule must not block depot tiles. */
-	bool finding_manual_depot = false;
+		TraceRestrictSlotID wait_couple_acquired_slot = TraceRestrictSlotID::Invalid(); ///< Only a membership newly acquired by this waiting order; saved in CPLM.
 
-	RailTypes railtypes{}; ///< On which rail types the train can run.
+		RailTypes railtypes{}; ///< On which rail types the train can run.
 	RailTypes compatible_railtypes{}; ///< With which rail types the train is compatible.
 
 	TrainForceProceeding force_proceed{}; ///< How the train should behave when it encounters next obstacle.
@@ -269,7 +276,6 @@ struct Train final : public GroundVehicle<Train, VehicleType::Train> {
 	/** Ticks waiting in front of a signal, ticks being stuck or a counter for forced proceeding through signals. */
 	uint16_t wait_counter = 0;
 
-	uint16_t reverse_distance = 0;
 	TileIndex fare_origin = INVALID_TILE, fare_last_tile = INVALID_TILE;
 	uint32_t fare_tiles = 0; ///< Distance since the last scheduled station or waypoint.
 	uint16_t tunnel_bridge_signal_num = 0;
@@ -282,9 +288,6 @@ struct Train final : public GroundVehicle<Train, VehicleType::Train> {
 	 * 0 = not a decoupled part, 1 = first part (stays at the station), 2 = second part (the decoupled tail).
 	 */
 	uint8_t decouple_part = 0;
-	uint16_t speed_restriction = 0;
-	uint16_t signal_speed_restriction = 0;
-	uint16_t crash_anim_pos = 0; ///< Crash animation counter, also used for realistic braking train brake overheating
 
 	/** Create new Train object. @copydoc GroundVehicle::GroundVehicle */
 	Train(VehicleID index) : GroundVehicleBase(index) {}
@@ -306,7 +309,6 @@ struct Train final : public GroundVehicle<Train, VehicleType::Train> {
 		if (this->track == TRACK_BIT_DEPOT || (this->vehstatus.Test(VehState::Hidden) && IsTrainOnBuriedRail(this))) return this->GetUndergroundRunningRailType();
 		return GetRailTypeByTrackBit(this->tile, this->track);
 	}
-	const struct BuriedTrack *GetBuriedDepot() const;
 	DiagDirection GetDepotFacing() const;
 	RailType GetUndergroundRunningRailType() const;
 
@@ -321,6 +323,7 @@ struct Train final : public GroundVehicle<Train, VehicleType::Train> {
 	uint Crash(bool flooded = false) override;
 	Money CalculateCurrentOverallValue() const;
 	Trackdir GetVehicleTrackdir() const override;
+	TileIndex GetCargoTile() const override;
 	TileIndex GetOrderStationLocation(StationID station) override;
 	ClosestDepot FindClosestDepot() const override;
 
@@ -359,6 +362,10 @@ struct Train final : public GroundVehicle<Train, VehicleType::Train> {
 	void UpdateAcceleration();
 
 	bool ConsistNeedsRepair() const;
+	/** Whether any part of this consist triggers the depot/bridge speed reduction. */
+	bool ConsistNeedsSpeedReduction() const;
+	/** Refresh the ConsistSpeedReduction flag on this consist's primary. */
+	void RefreshConsistSpeedReductionFlag();
 
 private:
 	MaxSpeedInfo GetCurrentMaxSpeedInfoInternal(bool update_state) const;
@@ -839,7 +846,8 @@ inline int GetTileMarginInFrontOfTrain(const Train *v)
 	return GetTileMarginInFrontOfTrain(v, v->x_pos, v->y_pos);
 }
 
-int GetTrainStopLocation(StationID station_id, TileIndex tile, Train *moving_front, bool update_train_state, int *station_ahead, int *station_length);
+int GetTrainStopLocation(StationID station_id, TileIndex tile, Train *moving_front, bool update_train_state, int *station_ahead, int *station_length, Trackdir td = INVALID_TRACKDIR);
+int GetTrainStraightTrackOffset(Direction dir, int x_pos, int y_pos);
 
 int GetTrainRealisticAccelerationAtSpeed(const int speed, const int mass, const uint32_t cached_power, const uint32_t max_te, const uint32_t air_drag, const RailTypes railtypes);
 int GetTrainEstimatedMaxAchievableSpeed(const Train *train, int mass, const int speed_cap);

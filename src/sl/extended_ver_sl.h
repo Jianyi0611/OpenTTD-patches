@@ -242,6 +242,7 @@ enum SlXvFeatureIndex {
 	XSLFI_WAIT_COUPLE_SLOT,                       ///< Optional acquire/wait/return slot.
 	XSLFI_DECOUPLE_KEEP_LATENESS,                 ///< Independent schedules reset lateness unless opted out.
 	XSLFI_WAIT_COUPLE_CRITERIA,                   ///< Wait-for-couple orders may restrict the approaching train by slot, slot group and vehicle group.
+	XSLFI_DIAGONAL_RAIL_STATIONS,                 ///< Per-track platforms and reservations on straight corner tracks.
 	XSLFI_AIRCRAFT_ROLLING_RESERVATION,           ///< Directed taxi routes, exclusive rolling occupancy and pushback state.
 	XSLFI_EXTERNAL_CONNECTIONS,                   ///< Timed external journeys and order action.
 	XSLFI_AIRCRAFT_LANDING_BRAKE,                 ///< Aircraft landing rolls follow a quadratic braking profile.
@@ -252,6 +253,7 @@ enum SlXvFeatureIndex {
 	XSLFI_RAIL_TUNNEL_MIGRATION_STARTED,           ///< Remaining native tunnels are on the simulation's migration retry schedule.
 	XSLFI_UNDERGROUND_ROAD,                        ///< Buried road, its surface mouths and underground road stops.
 	XSLFI_BRIDGE_ROAD_STOP,                        ///< Drive-through bus and truck stops on the deck of a road bridge.
+	XSLFI_BURIED_DEPOT_SHELTER,                   ///< Train flags distinguish sheltered buried workshop vehicles from surface workshops.
 	XSLFI_SIZE,                                   ///< Total count of features, including null feature
 };
 

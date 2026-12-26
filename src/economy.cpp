@@ -9,6 +9,7 @@
 
 #include "stdafx.h"
 #include "underground_rail.h"
+#include "underground_road.h"
 #include "viewport_func.h"
 #include "external_city.h"
 #include "company_cmd.h"
@@ -29,6 +30,7 @@
 #include "newgrf_sound.h"
 #include "newgrf_industrytiles.h"
 #include "newgrf_station.h"
+#include "rail_platform_geometry.h"
 #include "newgrf_airporttiles.h"
 #include "newgrf_roadstop.h"
 #include "object.h"
@@ -363,18 +365,11 @@ void ChangeOwnershipOfCompanyItems(Owner old_owner, Owner new_owner)
 	 * the client. This is needed as it needs to know whether "you" really
 	 * are the current local company. */
 	AutoRestoreBackup cur_company(_current_company, old_owner);
-	for (auto it = _buried_tracks.begin(); it != _buried_tracks.end();) {
-		if (it->second.owner == old_owner.base()) {
-			if (new_owner == INVALID_OWNER) {
-				for (Track tr = TRACK_BEGIN; tr < TRACK_END; ++tr) RemoveBuriedSignalProgram(it->second, tr);
-				it = _buried_tracks.erase(it);
-				continue;
-			}
-			it->second.owner = new_owner.base();
-		}
-		++it;
-	}
-	if (!_buried_tracks.empty() || new_owner == INVALID_OWNER) MarkAllViewportMapLandscapesDirty();
+	/* During liquidation the sharing checks still need the physical owner
+	 * of each underground vehicle position and depot order. */
+	if (new_owner != INVALID_OWNER) ChangeOwnerOfBuriedRail(old_owner, new_owner);
+	if (new_owner != INVALID_OWNER) ChangeOwnerOfBuriedRoads(old_owner, new_owner);
+	if (!_buried_tracks.empty() || !_buried_roads.empty() || new_owner == INVALID_OWNER) MarkAllViewportMapLandscapesDirty();
 	/* In all cases, make spectators of clients connected to that company */
 	if (_networking) NetworkClientsToSpectators(old_owner);
 	if (old_owner == _local_company) {
@@ -574,6 +569,8 @@ void ChangeOwnershipOfCompanyItems(Owner old_owner, Owner new_owner)
 		/* Depending on sharing settings, other companies could be affected too.
 		 * Let the infrastructure sharing code handle this. */
 		HandleSharingCompanyDeletion(old_owner);
+		ChangeOwnerOfBuriedRail(old_owner, INVALID_OWNER);
+		ChangeOwnerOfBuriedRoads(old_owner, INVALID_OWNER);
 	}
 	TraceRestrictUpdateCompanyID(old_owner, new_owner);
 
@@ -1914,9 +1911,16 @@ static void HandleStationRefit(Vehicle *v, Vehicle *v_start, CargoArray &consist
 		 * cases the next hop of the vehicle doesn't really tell us anything if the cargo had been
 		 * "via any station" before reserving. We rather produce some more "any station" cargo than
 		 * misrouting it. */
-		for_parts(ReturnCargoAction(st, StationID::Invalid()));
-		CommandCost cost = Command<Commands::RefitVehicle>::Do(DoCommandFlag::Execute, v_start->index, new_cid, 0xFF, true, false, refit_units); // Auto-refit this complete unit.
-		if (cost.Succeeded()) v->Primary()->profit_this_year -= cost.GetCost() << 8;
+			const CargoType old_cid = GetOverallCargoOfArticulatedVehicle(v_start);
+			for_parts(ReturnCargoAction(st, StationID::Invalid()));
+			CommandCost cost = Command<Commands::RefitVehicle>::Do(DoCommandFlag::Execute, v_start->index, new_cid, 0xFF, true, false, refit_units); // Auto-refit this complete unit.
+			if (cost.Succeeded()) {
+				v->Primary()->profit_this_year -= cost.GetCost() << 8;
+				const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
+				if (pax != INVALID_CARGO && (new_cid == pax || old_cid == pax)) {
+					PassengerServices::ClearTickTimetable();
+				}
+			}
 	}
 
 	/* Add new capacity to consist capacity and reserve cargo */
@@ -2114,17 +2118,27 @@ static void LoadUnloadVehicle(Vehicle *front, PassengerBoarding *boarding)
 			}
 		}
 	}
-	const TileArea layered_platform = front->type == VehicleType::Train ? GetLayeredRailPlatformArea(Train::From(station_vehicle), st) : TileArea{};
+	const Train *loading = front->type == VehicleType::Train ? Train::From(station_vehicle) : nullptr;
+	const auto buried_step = loading != nullptr ? GetTrainBuriedPosition(loading) : std::nullopt;
+	const auto buried_platform = buried_step.has_value() ? GetBuriedPlatformPosition(*buried_step, st->index.base()) : std::nullopt;
+	const TileArea layered_platform = loading != nullptr && !buried_step.has_value() ? GetLayeredRailPlatformArea(loading, st) : TileArea{};
 	const bool on_layered_platform = !layered_platform.IsEmpty();
-	if (on_layered_platform) pull_through_mode = false;
 	int platform_length_left = 0;
-	if (on_layered_platform) {
+	if (buried_platform.has_value()) {
+		pull_through_mode = false;
+		platform_length_left = GetBuriedPlatformLength(buried_step->entry_level, *buried_platform, st->index.base()) - front->GetGroundVehicleCache()->cached_total_length;
+	} else if (on_layered_platform) {
+		pull_through_mode = false;
 		const Axis axis = DiagDirToAxis(DirToDiagDir(station_vehicle->GetMovingDirection()));
 		platform_length_left = (axis == Axis::X ? layered_platform.w : layered_platform.h) * TILE_SIZE - front->GetGroundVehicleCache()->cached_total_length;
-	} else if (pull_through_mode) {
-		platform_length_left = st->GetPlatformLength(station_tile, ReverseDiagDir(DirToDiagDir(station_vehicle->GetMovingDirection()))) * TILE_SIZE - GetTileMarginInFrontOfTrain(Train::From(station_vehicle));
-	} else if (front->type == VehicleType::Train && IsRailStationTile(station_tile)) {
-		platform_length_left = st->GetPlatformLength(station_tile) * TILE_SIZE - front->GetGroundVehicleCache()->cached_total_length;
+	} else if (loading != nullptr && !buried_step.has_value()) {
+		const RailPlatformPosition position{station_tile, loading->GetVehicleTrackdir()};
+		platform_length_left = GetRailPlatformLengthAhead(position.Reverse());
+		if (pull_through_mode) {
+			platform_length_left -= GetTileMarginInFrontOfTrain(loading);
+		} else {
+			platform_length_left += GetRailPlatformLengthAhead(position) - position.PieceLength() - front->GetGroundVehicleCache()->cached_total_length;
+		}
 	}
 
 	CargoStationIDVectorSet next_station = front->GetNextStoppingStation();
@@ -2176,7 +2190,8 @@ static void LoadUnloadVehicle(Vehicle *front, PassengerBoarding *boarding)
 		}
 	}
 
-	if (front->type == VehicleType::Train && !on_layered_platform && (!IsTileType(station_tile, TileType::Station) || GetStationIndex(station_tile) != st->index)) {
+	if (loading != nullptr && !buried_platform.has_value() && !on_layered_platform &&
+			(buried_step.has_value() || !IsTileType(station_tile, TileType::Station) || GetStationIndex(station_tile) != st->index)) {
 		/* The train reversed in the station. Take the "easy" way
 		 * out and let the train just leave as it always did. */
 		front->vehicle_flags.Set(VehicleFlag::LoadingFinished);
@@ -2205,6 +2220,9 @@ static void LoadUnloadVehicle(Vehicle *front, PassengerBoarding *boarding)
 
 	uint artic_part = 0; // Articulated part we are currently trying to load. (not counting parts without capacity)
 	bool suppress_artic_load = false;
+	/* All coaches use the same passenger queue and next stops. An unload
+	 * (including returned reservations) or a refit can change that queue. */
+	std::optional<StationCargoList::Iterator> passenger_cursor;
 	Vehicle *moving_front = front->GetMovingFront();
 	for (Vehicle *v = moving_front; v != nullptr; v = v->GetMovingNext()) {
 		if (pull_through_mode && Train::From(v)->flags.Test(VehicleRailFlag::BeyondPlatformEnd)) {
@@ -2267,6 +2285,7 @@ static void LoadUnloadVehicle(Vehicle *front, PassengerBoarding *boarding)
 		}
 
 		if (v->vehicle_flags.Test(VehicleFlag::CargoUnloading) && (GetUnloadType(v) != OrderUnloadType::NoUnload)) {
+			passenger_cursor.reset();
 			uint cargo_count = v->cargo.UnloadCount();
 			uint amount_unloaded = _settings_game.order.gradual_loading ? std::min(cargo_count, GetLoadAmount(v)) : cargo_count;
 			bool remaining = false; // Are there cargo entities in this vehicle that can still be unloaded here?
@@ -2344,6 +2363,7 @@ static void LoadUnloadVehicle(Vehicle *front, PassengerBoarding *boarding)
 				suppress_artic_load = true;
 				continue;
 			}
+			passenger_cursor.reset();
 			HandleStationRefit(v, v_start, consist_capleft, st, next_station, front->current_order.GetRefitCargo(), false, boarding);
 			ge = &st->goods[v->cargo_type];
 			ged = &ge->CreateData();
@@ -2395,6 +2415,7 @@ static void LoadUnloadVehicle(Vehicle *front, PassengerBoarding *boarding)
 				if (v->cargo.StoredCount() == 0) TriggerVehicleRandomisation(v, VehicleRandomTrigger::NewCargo);
 				if (_settings_game.order.gradual_loading) cap_left = std::min(cap_left, GetLoadAmount(v));
 
+				AutoRestoreBackup cursor(boarding->load_cursor, front->type == VehicleType::Train ? &passenger_cursor : nullptr);
 				uint loaded = ged->cargo.Load(cap_left, &v->cargo, next_station.Get(v->cargo_type), v->GetCargoTile(), v, boarding);
 				if (v->cargo.ActionCount(VehicleCargoList::MoveToAction::Load) > 0) {
 					/* Remember if there are reservations left so that we don't stop
@@ -2617,7 +2638,7 @@ static void LoadUnloadVehicle(Vehicle *front, PassengerBoarding *boarding)
 }
 
 /**
- * Drop the loading-queue entries which cannot describe a vehicle loading here.
+ * Advance loading timers while dropping entries that no longer load here.
  *
  * An entry refers to its vehicle by pointer and to the station through the
  * vehicle's last_station_visited at the time PrepareUnload() registered it.
@@ -2635,10 +2656,12 @@ static void LoadUnloadVehicle(Vehicle *front, PassengerBoarding *boarding)
  * own; the vehicle is the authority on whether it is loading, and dropping a
  * stranded entry simply stops the station from processing a vehicle it has no
  * business processing.
- * @param st The station whose loading list to clean up.
+ * @param st The station whose loading list to process.
+ * @return Last vehicle due for loading this tick, or nullptr if none is due.
  */
-static void DropStrandedLoadingVehicles(Station *st)
+static Vehicle *AdvanceStationLoading(Station *st)
 {
+	Vehicle *last_loading = nullptr;
 	auto &vehicles = st->loading_vehicles;
 	for (auto it = vehicles.begin(); it != vehicles.end(); ) {
 		Vehicle *v = *it;
@@ -2659,6 +2682,10 @@ static void DropStrandedLoadingVehicles(Station *st)
 				!v->current_order.IsAnyLoadingType();
 
 		if (!stranded) {
+			if (!v->vehstatus.Any({VehState::Stopped, VehState::Crashed}) && !v->current_order.IsType(OT_LOADING_ADVANCE)) {
+				assert(v->load_unload_ticks != 0);
+				if (--v->load_unload_ticks == 0) last_loading = v;
+			}
 			++it;
 			continue;
 		}
@@ -2667,6 +2694,7 @@ static void DropStrandedLoadingVehicles(Station *st)
 				st->index, index, v->name.c_str());
 		it = vehicles.erase(it);
 	}
+	return last_loading;
 }
 
 /**
@@ -2688,19 +2716,7 @@ void LoadUnloadStation(Station *st, bool passenger_sale)
 	/* No vehicle is here... */
 	if (st->loading_vehicles.empty()) return;
 
-	DropStrandedLoadingVehicles(st);
-	if (st->loading_vehicles.empty()) return;
-
-	Vehicle *last_loading = nullptr;
-
-	/* Check if anything will be loaded at all. Otherwise we don't need to reserve either. */
-	for (Vehicle *v : st->loading_vehicles) {
-		if (v->vehstatus.Any({VehState::Stopped, VehState::Crashed}) || v->current_order.IsType(OT_LOADING_ADVANCE)) continue;
-
-		assert(v->load_unload_ticks != 0);
-		if (--v->load_unload_ticks == 0) last_loading = v;
-	}
-
+	Vehicle *last_loading = AdvanceStationLoading(st);
 	/* We only need to reserve and load/unload up to the last loading vehicle.
 	 * Anything else will be forgotten anyway after returning from this function.
 	 *
@@ -2709,31 +2725,24 @@ void LoadUnloadStation(Station *st, bool passenger_sale)
 	 * load_unload_ticks is still not 0.
 	 */
 	if (last_loading == nullptr) return;
-	/* An overdue interchange need not wait its turn in the map-wide queue
-	 * while an actual train is opening its doors. Run one sale for the platform
-	 * before its coaches claim seats, using the usual route and issue order. */
-	if (!passenger_sale && _settings_game.linkgraph.passenger_ticketing && st->next_passenger_sale <= _scaled_tick_counter) {
-		const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
-		if (pax != INVALID_CARGO && st->goods[pax].ConstCargoList().AvailableCount() > 0) {
-			for (const Vehicle *v : st->loading_vehicles) {
-				if (v->load_unload_ticks != 0 ||
-						(v->type != VehicleType::Train && v->type != VehicleType::Aircraft && v->type != VehicleType::Ship) ||
-						!PassengerLoadingOpen(*v) ||
-						v->vehstatus.Any({VehState::Stopped, VehState::Crashed}) || !v->current_order.IsType(OT_LOADING) ||
-						v->current_order.GetCargoLoadType(pax) == OrderLoadType::NoLoad) continue;
-				const Vehicle *part = v->First();
-				while (part != nullptr && !(part->cargo_type == pax && part->cargo_cap > part->cargo.RemainingCount())) part = part->Next();
-				if (part == nullptr) continue;
-				SellWaitingPassengerTickets(*st, false);
-				break;
-			}
-		}
-	}
+	/* Tickets are sold when the platform's waiting list changes and by the background
+	 * rotation, both before this loading round. Loading itself only checks tickets. */
 	PassengerBoarding boarding(st->index);
 
-	for (Vehicle *v : st->loading_vehicles) {
-		if (!v->vehstatus.Any({VehState::Stopped, VehState::Crashed}) && !v->current_order.IsType(OT_LOADING_ADVANCE)) LoadUnloadVehicle(v, &boarding);
-		if (v == last_loading) break;
+	/* LoadUnloadVehicle() can change this list while we iterate it:
+	 * - A RoRo detach can register another vehicle on the list (PrepareUnload()).
+	 * - A RoRo carrier loading a waiting road vehicle removes that vehicle from the list.
+	 * Neither depends on the vector's capacity, so walk a snapshot of the vehicles queued
+	 * when this round started and skip any which were removed during the round. */
+	const std::vector<Vehicle *> loading_snapshot = st->loading_vehicles;
+	for (Vehicle *v : loading_snapshot) {
+		if (std::find(st->loading_vehicles.begin(), st->loading_vehicles.end(), v) != st->loading_vehicles.end()) {
+			if (!v->vehstatus.Any({VehState::Stopped, VehState::Crashed}) && !v->current_order.IsType(OT_LOADING_ADVANCE)) {
+				LoadUnloadVehicle(v, &boarding);
+				PassengerSeatInventory::InvalidateVehicle(v->index);
+			}
+			if (v == last_loading) break;
+		}
 	}
 
 	/* Call the production machinery of industries */

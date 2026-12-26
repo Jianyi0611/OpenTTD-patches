@@ -806,14 +806,22 @@ struct PassengerRouteHint {
 	StationID destination;
 	uint64_t tick;
 	uint8_t legs;
-	VehicleID vehicle[2];
-	OrderListID schedule[2];
-	VehicleOrderID cursor[2], board[2], leave[2];
+	VehicleID vehicle[4];
+	OrderListID schedule[4];
+	VehicleOrderID cursor[4], board[4], leave[4];
+};
+
+/** A sale found nothing to sell towards one destination. The answer stands while the
+ * timetable is unchanged, and never for longer than the background refresh interval. */
+struct PassengerSaleMiss {
+	uint64_t tick = 0;      ///< Scaled tick of that sale.
+	PassengerTicket ticket; ///< The unsold answer, including its waiting-list state.
 };
 
 /** Station data structure */
 Station *GetBridgePlatform(TileIndex tile);
 Station *GetBridgePlatformByRamp(TileIndex ramp);
+std::vector<Station *> GetBridgePlatformsByRamp(TileIndex ramp);
 TileArea GetBridgePlatformArea(TileIndex tile, const Station *st);
 void RemoveRailBridgePlatform(Station *st, const TileArea &area);
 
@@ -841,10 +849,15 @@ struct Station final : SpecializedStation<Station, false> {
 	std::vector<TileIndex> bridge_platform_tiles; ///< Sorted occupied deck tiles; ground facilities can share these coordinates.
 	void IndexBridgePlatform(bool add);
 	std::vector<TileIndex> bridge_road_stop_tiles; ///< Sorted road bridge deck tiles carrying one of this station's road stops.
+	std::vector<uint16_t> bridge_road_stop_styles; ///< Parallel deck tiles: RoadStopSpec index in the station's roadstop_speclist.
 	void IndexBridgeRoadStop(bool add);
 
 	std::map<StationID, PassengerRouteHint> passenger_routes;
+	/** Destinations a sale found nothing for, by destination and query kind
+	 * (bit 0 interchange-only, bit 1 prepaid). Saved so joining clients match. */
+	std::map<std::pair<StationID, uint8_t>, PassengerSaleMiss> passenger_misses;
 	uint64_t next_passenger_sale = 0; ///< Due time of the next background sale, for fair service across stations.
+	bool passenger_sale_requested = false; ///< Platform's waiting list changed and needs a sale before vehicles load.
 public:
 	RoadStop *GetPrimaryRoadStop(RoadStopType type) const
 	{

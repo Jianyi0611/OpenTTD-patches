@@ -11,6 +11,7 @@
 #include "../debug.h"
 #include "../vehicle_func.h"
 #include "../train.h"
+#include "../buried_rail_depot.h"
 #include "../train_cmd.h"
 #include "../roadveh.h"
 #include "../underground_road.h"
@@ -33,6 +34,7 @@
 #include "../core/format.hpp"
 
 #include "saveload.h"
+#include "saveload_buffer.h"
 #include "vehicle_sl.h"
 
 #include "table/strings.h"
@@ -41,9 +43,25 @@
 
 #include "../safeguards.h"
 
+bool IsShelteredBuriedRailDepotStateValid(const Train &part);
+
 extern btree::btree_multimap<VehicleID, PendingSpeedRestrictionChange> _pending_speed_restriction_change_map;
 
 extern SaveLoadStructHandlerFactory MakeOrderExtraDataStructHandler();
+
+/* Defined in roadveh_transport.cpp. Declared locally instead of in a public
+ * header so touching this never forces a full rebuild. */
+void RVTransportRebuildWeightIndex();
+
+namespace {
+struct RVTransportLoadWeightIndexScope {
+	RVTransportLoadWeightIndexScope() { RVTransportRebuildWeightIndex(); }
+
+	RVTransportLoadWeightIndexScope(const RVTransportLoadWeightIndexScope &) = delete;
+	RVTransportLoadWeightIndexScope &operator=(const RVTransportLoadWeightIndexScope &) = delete;
+};
+
+}
 
 /**
  * Link front and rear multiheaded engines to each other
@@ -306,6 +324,40 @@ void RebuildTrainUnitMains()
 					main->other_multiheaded_part = u;
 				}
 			}
+			/* Every articulated member lies in one consecutive segment next to its
+			 * base; cross-unit same-chain refs are not a valid v4 encoding.
+			 *
+			 * Build a pointer -> chain-index map and group the parts by main once.
+			 * The old check walked the whole chain and then the whole segment for
+			 * every part, which was O(L^2) per consist. */
+			std::map<const Train *, size_t> chain_index;
+			for (size_t i = 0; i < chain.size(); i++) chain_index.emplace(chain[i], i);
+
+			std::map<const Train *, std::vector<size_t>> parts_by_main;
+			for (size_t i = 0; i < chain.size(); i++) {
+				Train *u = chain[i];
+				if (!u->IsArticulatedPart() || !u->HasUnitMain()) continue;
+				parts_by_main[Train::From(u->GetUnitMain())].push_back(i);
+			}
+
+			struct MainCheck {
+				size_t main_index;
+				size_t left_start;
+				size_t right_end;
+				std::vector<size_t> indices;
+			};
+			std::map<const Train *, MainCheck> checks;
+			for (const auto &[main, indices] : parts_by_main) {
+				auto found = chain_index.find(main);
+				if (found == chain_index.end()) continue;
+				const size_t m = found->second;
+				size_t left_start = m;
+				while (left_start > 0 && std::binary_search(indices.begin(), indices.end(), left_start - 1)) --left_start;
+				size_t right_end = m;
+				while (right_end + 1 < chain.size() && std::binary_search(indices.begin(), indices.end(), right_end + 1)) ++right_end;
+				checks.emplace(main, MainCheck{m, left_start, right_end, indices});
+			}
+
 			for (size_t i = 0; i < chain.size(); i++) {
 				Train *u = chain[i];
 				if (u->IsMultiheaded() && u->other_multiheaded_part == nullptr &&
@@ -314,20 +366,28 @@ void RebuildTrainUnitMains()
 				}
 				if (!u->IsArticulatedPart() || !u->HasUnitMain()) continue;
 				Train *main = Train::From(u->GetUnitMain());
-				/* Every articulated member lies in one consecutive segment next to
-				 * its base; cross-unit same-chain refs are not a valid v4 encoding. */
-				int direction = 0;
-				for (size_t j = 0; j < chain.size(); j++) {
-					if (chain[j] == main) { direction = j < i ? -1 : 1; break; }
-				}
-				for (Train *p = u; p != main; p = direction < 0 ? p->Previous() : p->Next()) {
-					if (p == nullptr || !p->IsArticulatedPart() || !p->HasUnitMain() || p->GetUnitMain() != main) {
-						SlErrorCorrupt("Non-contiguous train articulated unit");
+				auto check_it = checks.find(main);
+				if (check_it == checks.end()) SlErrorCorrupt("Non-contiguous train articulated unit");
+				const MainCheck &check = check_it->second;
+				/* Keep the original order of checks: contiguity on this part's
+				 * side first, then the neighbour on the opposite side. */
+				if (i < check.main_index) {
+					if (i < check.left_start) SlErrorCorrupt("Non-contiguous train articulated unit");
+					const size_t other = check.main_index + 1;
+					if (other < chain.size() && std::binary_search(check.indices.begin(), check.indices.end(), other)) {
+						SlErrorCorrupt("Train unit base lies inside articulated run");
 					}
+				} else if (i > check.main_index) {
+					if (i > check.right_end) SlErrorCorrupt("Non-contiguous train articulated unit");
+					if (check.main_index > 0) {
+						const size_t other = check.main_index - 1;
+						if (std::binary_search(check.indices.begin(), check.indices.end(), other)) {
+							SlErrorCorrupt("Train unit base lies inside articulated run");
+						}
+					}
+				} else {
+					SlErrorCorrupt("Non-contiguous train articulated unit");
 				}
-				const Train *other_side = direction < 0 ? main->Previous() : main->Next();
-				if (other_side != nullptr && other_side->IsArticulatedPart() && other_side->HasUnitMain() &&
-						other_side->GetUnitMain() == main) SlErrorCorrupt("Train unit base lies inside articulated run");
 			}
 			continue;
 		}
@@ -576,6 +636,22 @@ void AfterLoadVehiclesPhase1(bool part_of_load)
 	SCOPE_INFO_FMT([&si_v], "AfterLoadVehiclesPhase1: {}", VehicleInfoDumper(si_v));
 	for (Vehicle *v : Vehicle::Iterate()) {
 		si_v = v;
+		if (part_of_load && v->type == VehicleType::Train) {
+			auto *train = Train::From(v);
+			if (train->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) {
+				if (SlXvIsFeatureMissing(XSLFI_BURIED_DEPOT_SHELTER)) {
+					SlErrorCorrupt("Invalid sheltered underground depot vehicle");
+				} else if (GetShelteredBuriedRailDepot(*train) == nullptr) {
+					if (IsShelteredBuriedRailDepotStateValid(*train)) {
+						/* The topology is valid; only the current infrastructure-usage policy
+						 * disallows this depot. Let the normal invalid-vehicle cleanup handle it. */
+						train->flags.Reset(VehicleRailFlag::ShelteredInBuriedDepot);
+					} else {
+						SlErrorCorrupt("Invalid sheltered underground depot vehicle");
+					}
+				}
+			}
+		}
 		/* Reinstate the previous pointer */
 		if (v->Next() != nullptr) {
 			v->Next()->previous = v;
@@ -838,6 +914,10 @@ void AfterLoadVehiclesPhase2(bool part_of_load)
 {
 	const Vehicle *si_v = nullptr;
 	SCOPE_INFO_FMT([&si_v], "AfterLoadVehiclesPhase2: {}", VehicleInfoDumper(si_v));
+	/* ConsistChanged() recomputes the carried RoRo weight for every chain.
+	 * Build one reverse index up front instead of scanning the whole vehicle
+	 * pool once per chain. */
+	RVTransportLoadWeightIndexScope carried_weight_index;
 	for (Vehicle *v : Vehicle::IterateFrontOnly()) {
 		si_v = v;
 		assert(v->First() != nullptr);
@@ -1036,6 +1116,14 @@ void AfterLoadVehiclesPhase2(bool part_of_load)
 			t->unitnumber = Company::Get(t->owner)->freeunits[t->type].UseID(GetFreeUnitNumber(t->type, t->owner));
 		}
 	}
+
+	/* Recompute the conservative speed-reduction flag on every consist after
+	 * the chains, primary carriers and tile hashes are rebuilt. Older saves and
+	 * network snapshots can retain a missing primary flag after mid-chain
+	 * primary surgery (couple/decouple/depot rebuild). */
+	for (Train *t : Train::IterateFrontOnly()) {
+		if (t->Primary() != nullptr) t->Primary()->RefreshConsistSpeedReductionFlag();
+	}
 }
 
 void AfterLoadVehiclesRemoveAnyFoundInvalid()
@@ -1166,7 +1254,72 @@ void IncludeBaseVehicleDescription(std::vector<SaveLoad> &slt)
 	SlFilterNamedSaveLoadTable(GetVehicleDescription(VehicleType::End), slt);
 }
 
+/** Cache the fixed-width fields of a single filtered vehicle subtable.
+ * The handler owns this plan only for the duration of the table. References,
+ * conversions, nested structures and variable fields stay with the serializer. */
+class VehicleSavePlan {
+	enum class Kind : uint8_t { Other, Boolean, U8, U16, U32, U64 };
+	struct Field {
+		size_t offset;
+		Kind kind;
+	};
+	std::vector<Field> fields;
+
+	static Kind Classify(const SaveLoad &sld)
+	{
+		if (sld.global || sld.cmd != SL_VAR) return Kind::Other;
+		const auto type = sld.conv;
+		if (type == SLE_BOOL) return Kind::Boolean;
+		if (type == SLE_UINT8 || type == SLE_INT8) return Kind::U8;
+		if (type == SLE_UINT16 || type == SLE_INT16) return Kind::U16;
+		if (type == SLE_UINT32 || type == SLE_INT32) return Kind::U32;
+		if (type == SLE_UINT64 || type == SLE_INT64) return Kind::U64;
+		return Kind::Other;
+	}
+
+	template <typename T>
+	static T Read(const uint8_t *ptr)
+	{
+		T value;
+		memcpy(&value, ptr, sizeof(value));
+		return value;
+	}
+
+public:
+	void Save(Vehicle *v, SaveLoadTable table)
+	{
+		if (this->fields.empty()) {
+			this->fields.reserve(table.size());
+			for (const auto &sld : table) {
+				const Kind kind = Classify(sld);
+				this->fields.push_back({kind == Kind::Other ? 0 : sld.offset, kind});
+			}
+		}
+
+		MemoryDumper *out = MemoryDumper::GetCurrent();
+		for (size_t i = 0; i < this->fields.size(); ++i) {
+			const Field &field = this->fields[i];
+			const auto *ptr = reinterpret_cast<const uint8_t *>(v) + field.offset;
+			switch (field.kind) {
+				case Kind::Boolean: out->WriteByte(Read<bool>(ptr) ? 1 : 0); break;
+				case Kind::U8: out->WriteByte(*ptr); break;
+				case Kind::U16: out->RawWriteBytes(2).RawWriteUint16(Read<uint16_t>(ptr)); break;
+				case Kind::U32: out->RawWriteBytes(4).RawWriteUint32(Read<uint32_t>(ptr)); break;
+				case Kind::U64: out->RawWriteBytes(8).RawWriteUint64(Read<uint64_t>(ptr)); break;
+				case Kind::Other: {
+					const size_t start = i;
+					while (i + 1 < this->fields.size() && this->fields[i + 1].kind == Kind::Other) ++i;
+					SlObjectSaveFiltered(v, table.subspan(start, i - start + 1));
+					break;
+				}
+			}
+		}
+	}
+};
+
 struct VehicleCommonStructHandler final : public TypedSaveLoadStructHandler<VehicleCommonStructHandler, Vehicle> {
+	mutable VehicleSavePlan plan;
+
 	NamedSaveLoadTable GetDescription() const override
 	{
 		return GetVehicleDescription(VehicleType::End);
@@ -1189,7 +1342,7 @@ struct VehicleCommonStructHandler final : public TypedSaveLoadStructHandler<Vehi
 			} else {
 			v->consist_unit_main = (v->GetUnitMain() == v) ? 1 : 0;
 		}
-		SlObjectSaveFiltered(v, this->GetLoadDescription());
+		this->plan.Save(v, this->GetLoadDescription());
 	}
 
 	void Load(Vehicle *v) const override
@@ -1332,6 +1485,8 @@ struct AircraftJunctionActionStructHandler final : public TypedSaveLoadStructHan
 };
 
 struct VehicleTypeStructHandler final : public TypedSaveLoadStructHandler<VehicleTypeStructHandler, Vehicle> {
+	mutable VehicleSavePlan plan;
+
 	const VehicleType type;
 
 	VehicleTypeStructHandler(VehicleType type) : type(type) {}
@@ -1343,7 +1498,7 @@ struct VehicleTypeStructHandler final : public TypedSaveLoadStructHandler<Vehicl
 
 	void Save(Vehicle *v) const override
 	{
-		if (v->type == this->type) SlObjectSaveFiltered(v, this->GetLoadDescription());
+		if (v->type == this->type) this->plan.Save(v, this->GetLoadDescription());
 	}
 
 	void Load(Vehicle *v) const override

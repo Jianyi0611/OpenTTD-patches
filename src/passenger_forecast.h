@@ -71,6 +71,9 @@ struct PassengerForecastCall {
 	uint32_t untimed_travel_steps = 0; ///< Steps along the forecast without explicit timetabled travel time.
 	uint32_t unmeasured_travel_steps = 0; ///< Steps along the forecast with zero travel time recorded.
 	std::string number;
+	/* Set by the ticket office when adopting the forecast as its timetable. */
+	OrderListID schedule = OrderListID::Invalid();
+	uint8_t visit = 0; ///< Intervening departures at this order before boarding.
 };
 
 struct PassengerForecast {
@@ -113,16 +116,25 @@ struct PassengerForecastContext {
 /** The single fare-distance formula used by ticket sales and the query. */
 uint PassengerFareDistanceXY(uint x1, uint y1, uint x2, uint y2, uint external1 = 0, uint external2 = 0);
 
+bool IsPassengerThroughDepot(const Order &order, bool depot_stops_train);
 PassengerForecastStep CapturePassengerForecastStep(const Order &order, CargoType cargo, uint ticks_per_minute, bool depot_stops_train);
 
 PassengerForecast ForecastPassengerCalls(const PassengerForecastContext &ctx, const PassengerForecastCarrier &carrier, uint work,
 		const std::atomic<bool> &cancelled);
 
 /** Forecast a live vehicle from its own orders. Shares the kernel with the query. */
-std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle, CargoType cargo);
+std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle, CargoType cargo, bool isolated = false, uint max_circuits = 3);
 
 /** Call after editing orders/timetables so the per-tick plan cache cannot sell stale numbers. */
 void InvalidatePassengerForecastPlans();
+
+/** Drop only the cached plans (and executed-schedule copies) that reference this order list's timings. */
+void InvalidatePassengerForecastPlan(OrderListID schedule);
+
+/** Whether the cached plan holds a root entry for this order list. */
+bool IsPassengerForecastPlanCached(OrderListID schedule, bool isolated = false);
+/** Whether the cached plan holds an executed-schedule copy for this order list. */
+bool IsPassengerForecastExecutedPlanCached(OrderListID schedule, bool isolated = false);
 
 /** Bumped whenever an order plan changes. Structural caches key their contents
  * on it so they can outlive a single tick. */

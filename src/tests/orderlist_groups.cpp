@@ -11,6 +11,10 @@
 #include "../3rdparty/catch2/catch.hpp"
 #include "../aircraft.h"
 #include "../company_base.h"
+#include "../cargotype.h"
+#include "../passenger_forecast.h"
+#include "../passenger_journey.h"
+#include "../settings_type.h"
 #include "../company_func.h"
 #include "../network/network_type.h"
 #include "../order_backup.h"
@@ -20,6 +24,9 @@
 #include "../core/pool_func.hpp"
 #include "../core/backup_type.hpp"
 #include "../train.h"
+#include "../engine_base.h"
+#include "../roadveh.h"
+#include "../core/random_func.hpp"
 #include "../schedule_group_gui.h"
 #include "../depot_base.h"
 #include "../linkgraph/linkgraph.h"
@@ -29,6 +36,7 @@
 #include "../rail_map.h"
 #include "../scope.h"
 #include "../station_base.h"
+#include "../timetable.h"
 #include "../tracerestrict.h"
 #include "../waypoint_base.h"
 
@@ -46,6 +54,8 @@ protected:
 	}
 	~ScheduleGroupFixture()
 	{
+		/* Tests recycle vehicle and order IDs without advancing the game clock. */
+		PassengerServices::ClearTickTimetable();
 		_vehicle_pool.CleanPool();
 		_orderlist_pool.CleanPool();
 		_company_pool.CleanPool();
@@ -68,6 +78,674 @@ protected:
 		return OrderList::Get(*result.GetResultData<OrderListID>());
 	}
 };
+
+TEST_CASE("Passenger tickets - an external trip is a destination even when encoded as a depot order")
+{
+	Order trip;
+	trip.MakeGoToDepot(DepotID{17}, OrderDepotTypeFlag::PartOfOrders);
+	trip.SetDepotExtraFlags(OrderDepotExtraFlag::ExternalTrip);
+	REQUIRE(trip.IsExternalTripOrder());
+	CHECK_FALSE(IsPassengerThroughDepot(trip, false));
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger tickets - a through depot must agree with the forecast")
+{
+	SetupCargoForClimate(LandscapeType::Temperate);
+	const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
+	REQUIRE(pax != INVALID_CARGO);
+	AutoRestoreBackup stop_setting(_settings_game.vehicle.train_no_depot_temporary_stop, false);
+	OrderList *plan = Create("Depot between stations", OrderListID::Invalid(), false);
+	const StationID from{1}, to{2};
+	Order board, depot, alight;
+	board.MakeGoToStation(from);
+	depot.MakeGoToDepot(DepotID{17}, OrderDepotTypeFlag::PartOfOrders);
+	alight.MakeGoToStation(to);
+	bool through = false;
+	SECTION("Ordinary visit") { through = true; }
+	SECTION("Forced stop") { _settings_game.vehicle.train_no_depot_temporary_stop = true; }
+	SECTION("Refit") { depot.SetRefit(pax); }
+	SECTION("Service condition") { depot.SetDepotOrderType(OrderDepotTypeFlag::Service); }
+	SECTION("Halt") { depot.SetDepotActionType(ODATFB_HALT); }
+	SECTION("Sell") { depot.SetDepotActionType(ODATFB_SELL); }
+	SECTION("Unbunch") { depot.SetDepotActionType(ODATFB_UNBUNCH); }
+	plan->GetOrderVector().push_back(board);
+	plan->GetOrderVector().push_back(depot);
+	plan->GetOrderVector().push_back(alight);
+	plan->RecalculateDerivedCounters();
+	Train *train = AttachTrain(plan);
+	train->cargo_type = pax;
+	train->cargo_cap = 40;
+	train->cur_real_order_index = 0;
+	train->vehstatus.Reset(VehState::Stopped);
+	PassengerTicket ticket;
+	ticket.train = train->index;
+	ticket.schedule = plan->index;
+	ticket.call = 0;
+	ticket.visit = 1;
+	ticket.alight = to;
+	PassengerBoarding boarding(from);
+	const auto step = CapturePassengerForecastStep(depot, pax, 1, _settings_game.vehicle.train_no_depot_temporary_stop);
+	CHECK((step.action == PassengerForecastStep::Action::Move) == through);
+	CHECK(boarding.IsTicketValid(ticket, to) == through);
+	CHECK(boarding.IsTicketValid(ticket, to) == through); // Next coach, cached ride.
+	CHECK(CanContinuePassengerLeg(*train, to, pax) == through);
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger sales - rank competing rides on the booked departure")
+{
+	SetupCargoForClimate(LandscapeType::Temperate);
+	const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
+	REQUIRE(pax != INVALID_CARGO);
+	AutoRestoreBackup tickets(_settings_game.linkgraph.passenger_ticketing, true);
+	AutoRestoreBackup distribution(_settings_game.linkgraph.distribution_per_cargo[pax], DistributionType::Symmetric);
+	AutoRestoreBackup fares(_settings_game.linkgraph.passenger_through_fares, false);
+	AllocateMap(64, 64);
+	auto cleanup = scope_guard([] {
+		PassengerServices::ClearTickTimetable();
+		_vehicle_pool.CleanPool();
+		_station_pool.CleanPool();
+		_cargopacket_pool.CleanPool();
+		/* Pool cleanup skips packet destructors. Drop the derived waiting
+		 * ticket index just as the game does before reusing packet IDs. */
+		ClearCargoPacketDeferredPayments();
+		DeallocateMap();
+	});
+	Station *from = Station::Create(TileXY(10, 10));
+	from->facilities.Set(StationFacility::Train);
+	from->owner = owner;
+	const StationID near_stop = Station::Create(TileXY(45, 10))->index;
+	const StationID far_stop = Station::Create(TileXY(11, 10))->index;
+	auto *plan = Create("Return via intermediate stop", OrderListID::Invalid(), false);
+	for (StationID station : {from->index, near_stop, far_stop}) {
+		Order order;
+		order.MakeGoToStation(station);
+		plan->GetOrderVector().push_back(order);
+	}
+	plan->RecalculateDerivedCounters();
+	auto *train = AttachTrain(plan);
+	train->cargo_type = pax;
+	train->cargo_cap = 4;
+	train->cur_real_order_index = 0;
+	train->vehstatus.Reset(VehState::Stopped);
+
+	PassengerBoarding sale(from->index, true);
+	auto &queue = from->goods[pax].CreateData().cargo;
+	auto wait = [&](StationID stop, uint16_t count, uint16_t age) {
+		auto *packet = CargoPacket::Create(count, age, from->index, from->xy, Money{0});
+		packet->passenger_destination = stop;
+		queue.Append(packet, near_stop);
+		auto &offer = sale.tickets[stop];
+		offer.train = train->index;
+		offer.schedule = plan->index;
+		offer.call = 0;
+		offer.capacity = 4;
+		offer.alight = stop;
+		offer.reviewed = true;
+		return packet;
+	};
+	uint16_t age = 0;
+	bool sold = false, missed = false, next_visit = false;
+	SECTION("Same flow hop and a longer booked ride despite a shorter straight line") {}
+	SECTION("Aged connecting passengers") { age = 8; }
+	SECTION("Already turned away from a full departure") { missed = true; }
+	SECTION("Previously issued ticket") { sold = true; }
+	SECTION("Separate visit has its own inventory") { next_visit = true; }
+	auto *local = wait(near_stop, 3, age);
+	auto *through = wait(far_stop, 3, 0);
+	if (sold) local->SetPassengerTicket(sale.tickets.at(near_stop));
+	if (missed) local->ticket.rebooking = PassengerRebooking::Full;
+	if (next_visit) sale.tickets.at(far_stop).visit = 1;
+
+	queue.SellPassengerSeats(sale);
+	const bool local_first = age != 0 || missed || sold;
+	REQUIRE(local->ticket.train == train->index);
+	REQUIRE(through->ticket.train == train->index);
+	CHECK(local->Count() == (local_first || next_visit ? 3 : 1));
+	CHECK(through->Count() == (local_first && !next_visit ? 1 : 3));
+	CHECK(local->ticket.alight == near_stop);
+	CHECK(through->ticket.alight == far_stop);
+	CHECK(sale.inventory.Room(train->index, 0, 0, near_stop) == (next_visit ? 1 : 0));
+	CHECK(sale.inventory.Room(train->index, 1, 0, far_stop) == (next_visit ? 4 : local->Count()));
+	CHECK(queue.AvailableCount() == 6);
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger sales - station rating loss preserves issued seats")
+{
+	SetupCargoForClimate(LandscapeType::Temperate);
+	const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
+	REQUIRE(pax != INVALID_CARGO);
+	AllocateMap(64, 64);
+	auto cleanup = scope_guard([] {
+		_vehicle_pool.CleanPool();
+		_station_pool.CleanPool();
+		_cargopacket_pool.CleanPool();
+		DeallocateMap();
+		ClearCargoPacketDeferredPayments();
+	});
+	Station *station = Station::Create(TileXY(10, 10));
+	Station *from = Station::Create(TileXY(12, 10));
+	struct TestQueue : StationCargoList {
+		void OverstateCount() { ++this->count; }
+	} queue{};
+	PassengerTicket ticket;
+	ticket.train = Train::Create()->index;
+	ticket.alight = from->index;
+	auto *booked = CargoPacket::Create(uint16_t{7}, uint16_t{0}, station->index, station->xy, Money{0});
+	booked->SetPassengerTicket(ticket);
+	booked->through_fare = 1042;
+	StationCargoAmountMap remaining;
+	queue.Append(booked, from->index);
+	SECTION("An overstated count cannot keep a booked-only queue in the removal loop") {
+		queue.OverstateCount();
+		CHECK(queue.Truncate(1, &remaining) == 0);
+		queue.InvalidateCache();
+	}
+	SECTION("A mixed queue loses at most its unbooked passengers") {
+		queue.Append(CargoPacket::Create(uint16_t{3}, uint16_t{0}, from->index, from->xy, Money{0}), station->index);
+		REQUIRE(queue.Truncate(UINT_MAX, &remaining) == 3);
+		CHECK(remaining[from->index] == 0);
+	}
+	SECTION("Partial rating loss draws once and skips sold seats") {
+		SavedRandomSeeds saved;
+		SaveRandomSeeds(&saved);
+		auto restore = scope_guard([&] { RestoreRandomSeeds(saved); });
+		for (int i = 0; i < 4; ++i) {
+			queue.Append(CargoPacket::Create(uint16_t{3}, uint16_t{0}, from->index, from->xy, Money{0}), station->index);
+		}
+		_random.SetSeed(12345);
+		Random();
+		const auto expected = Random();
+		_random.SetSeed(12345);
+		CHECK(queue.Truncate(5, &remaining) == 5);
+		CHECK(Random() == expected);
+		CHECK(remaining[from->index] == 7);
+		CHECK(remaining[station->index] == 7);
+		CHECK(queue.AvailableCount() == 14);
+		CHECK(booked->Count() == 7);
+		CHECK(booked->ticket == ticket);
+		CHECK(booked->through_fare == 1042);
+		return;
+	}
+	SECTION("A full queue of sold seats cannot be partially reduced") {
+		REQUIRE(queue.Truncate(1, &remaining) == 0);
+	}
+	SECTION("Through passengers between trains survive rating loss and unticketed departures") {
+		ticket = PassengerTicket{};
+		booked->SetPassengerTicket(ticket);
+		REQUIRE(booked->HasThroughFare());
+		queue.Append(CargoPacket::Create(uint16_t{3}, uint16_t{0}, from->index, from->xy, Money{0}), station->index);
+		CHECK(queue.Abandon(UINT_MAX, true) == 3);
+		REQUIRE(queue.Truncate(1, &remaining) == 0);
+	}
+	SECTION("Rating loss does not remove a through passenger awaiting a connection") {
+		ticket = PassengerTicket{};
+		booked->SetPassengerTicket(ticket);
+		REQUIRE(queue.Truncate(UINT_MAX, &remaining) == 0);
+	}
+	SECTION("Removing the station still clears the entire queue") {
+		CHECK(queue.Truncate() == 7);
+		CHECK(queue.AvailableCount() == 0);
+		return;
+	}
+	REQUIRE(queue.AvailableCount() == 7);
+	CHECK(remaining[station->index] == 7);
+	CHECK(booked->ticket == ticket);
+	CHECK(booked->Count() == 7);
+	CHECK(booked->through_fare == 1042);
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger loading - source rerouting stays within staged transfers")
+{
+	SetupCargoForClimate(LandscapeType::Temperate);
+	const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
+	REQUIRE(pax != INVALID_CARGO);
+	AllocateMap(64, 64);
+	auto cleanup = scope_guard([] {
+		_vehicle_pool.CleanPool();
+		_station_pool.CleanPool();
+		_cargopacket_pool.CleanPool();
+		DeallocateMap();
+	});
+	Station *stop = Station::Create(TileXY(10, 10));
+	Station *origin = Station::Create(TileXY(12, 10));
+	Station *other = Station::Create(TileXY(14, 10));
+	VehicleCargoList &cargo = Train::Create()->cargo;
+	auto append = [&](Station *from, uint16_t count, StationID dest) {
+		auto *packet = CargoPacket::Create(count, uint16_t{0}, from->index, from->xy, Money{0});
+		packet->passenger_destination = dest;
+		cargo.Append(packet);
+		return packet;
+	};
+	auto *first = append(other, 3, stop->index);
+	bool match = false;
+	SECTION("The only matching source stays aboard") {}
+	SECTION("A matching source also has a transfer") { match = true; }
+	auto *second = append(match ? origin : Station::Create(TileXY(16, 10)), 1, stop->index);
+	auto &goods = stop->goods[pax];
+	REQUIRE(cargo.Stage(true, stop->index, {}, OrderUnloadType::UnloadIfPossible, &goods, pax, nullptr, stop->xy));
+	using Action = VehicleCargoList::MoveToAction;
+	const uint moved = cargo.Reassign<Action::Deliver, Action::Transfer>(4);
+	REQUIRE(moved == 4);
+	auto *through = append(origin, 2, other->index);
+	cargo.RerouteFromSource(UINT_MAX, &cargo, origin->index, stop->index, other->index, &goods);
+	REQUIRE(cargo.Packets()->size() == 3);
+	CHECK(cargo.Packets()->front() == (match ? second : first));
+	CHECK((*cargo.Packets())[1] == (match ? first : second));
+	CHECK(cargo.Packets()->back() == through);
+	CHECK(cargo.UnloadCount() == 4);
+	CHECK(cargo.RemainingCount() == 2);
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger loading - consecutive coaches share a queue without taking another service's passengers")
+{
+	SetupCargoForClimate(LandscapeType::Temperate);
+	const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
+	REQUIRE(pax != INVALID_CARGO);
+	AutoRestoreBackup tickets(_settings_game.linkgraph.passenger_ticketing, true);
+	AutoRestoreBackup distribution(_settings_game.linkgraph.distribution_per_cargo[pax], DistributionType::Symmetric);
+	AutoRestoreBackup fares(_settings_game.linkgraph.passenger_through_fares, false);
+	AllocateMap(64, 64);
+	auto cleanup = scope_guard([] {
+		PassengerServices::ClearTickTimetable();
+		_vehicle_pool.CleanPool();
+		_station_pool.CleanPool();
+		_cargopacket_pool.CleanPool();
+		DeallocateMap();
+	});
+	Station *station = Station::Create(TileXY(10, 10));
+	station->facilities.Set(StationFacility::Train);
+	station->owner = owner;
+	const StationID via = Station::Create(TileXY(12, 10))->index;
+	const StationID to = Station::Create(TileXY(15, 10))->index;
+	Train *front = Train::Create();
+	front->SetEngine();
+	front->SetFrontEngine();
+	Train *rear = Train::Create();
+	rear->SetWagon();
+	front->SetNext(rear);
+	front->owner = rear->owner = owner;
+	front->cargo_type = rear->cargo_type = pax;
+	front->cargo_cap = 2;
+	rear->cargo_cap = 8;
+
+	auto &queue = station->goods[pax].CreateData().cargo;
+	auto wait = [&](StationID hop, uint16_t count, PassengerTicket ticket) {
+		auto *packet = CargoPacket::Create(count, uint16_t{0}, station->index, station->xy, Money{0});
+		packet->passenger_destination = to;
+		packet->SetPassengerTicket(std::move(ticket));
+		queue.Append(packet, hop);
+		return packet;
+	};
+	PassengerTicket booked, pending;
+	booked.train = Train::Create()->index;
+	pending.rebooking = PassengerRebooking::Connection;
+	auto *wrong_hop = wait(via, 1, {});
+	auto *reserved = wait(to, 3, booked);
+	auto *transfer = wait(to, 4, pending);
+	wait(to, 5, {});
+
+	const std::array<StationID, 1> next{to};
+	PassengerBoarding boarding(station->index);
+	std::optional<StationCargoList::Iterator> cursor;
+	boarding.load_cursor = &cursor;
+	REQUIRE(queue.Load(front->cargo_cap, &front->cargo, next, station->xy, front, &boarding) == 2);
+	CHECK(queue.AvailableCount() == 11);
+	REQUIRE(queue.Load(rear->cargo_cap, &rear->cargo, next, station->xy, rear, &boarding) == 3);
+	CHECK(front->cargo.StoredCount() == 2);
+	CHECK(rear->cargo.StoredCount() == 3);
+	CHECK(queue.AvailableCount() == 8);
+	CHECK(queue.ReservedCount() == 0);
+	CHECK(wrong_hop->Count() == 1);
+	CHECK(reserved->ticket.train == booked.train);
+	CHECK(transfer->ticket.rebooking == pending.rebooking);
+}
+
+TEST_CASE("Passenger tickets - compare timed journeys inside a transfer tier")
+{
+	auto rank = [](int64_t time, uint64_t length, int64_t risk = 0) {
+		return PassengerRouteCost{time, length, risk}.Score(1, 100);
+	};
+	CHECK(rank(60, 101) < rank(62, 100));
+	CHECK(rank(60, 200) > rank(62, 100));
+	CHECK(rank(60, 100, 5) > rank(63, 100));
+	CHECK(rank(60, 5000) == 70);
+	CHECK(rank(60, 90) == 60);
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger tickets - graph fallback avoids a proven return on the same departure")
+{
+	SetupCargoForClimate(LandscapeType::Temperate);
+	const bool station_sale = GENERATE(false, true);
+	const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
+	REQUIRE(pax != INVALID_CARGO);
+	AllocateMap(64, 64);
+	auto cleanup = scope_guard([] {
+		PassengerServices::ClearTickTimetable();
+		InvalidatePassengerForecastPlans();
+		_vehicle_pool.CleanPool();
+		_station_pool.CleanPool();
+		LinkGraphSchedule::Clear();
+		_link_graph_pool.CleanPool();
+		DeallocateMap();
+	});
+	LinkGraph *graph = LinkGraph::Create(pax);
+	auto make_station = [&](uint x) {
+		Station *st = Station::Create(TileXY(x, 10));
+		st->owner = owner;
+		st->facilities.Set(StationFacility::BusStop);
+		st->goods[pax].link_graph = graph->index;
+		st->goods[pax].node = graph->AddNode(st);
+		return st;
+	};
+	Station *from = make_station(10), *nearby = make_station(20), *far = make_station(40), *dest = make_station(21);
+	auto connect = [&](Station *a, Station *b) {
+		graph->UpdateEdge(a->goods[pax].node, b->goods[pax].node, 100, 0, 80, {EdgeUpdateMode::Increase, EdgeUpdateMode::Unrestricted});
+	};
+	connect(from, far);
+	connect(far, nearby);
+	connect(nearby, dest);
+
+	auto make_plan = [&](const char *name, std::initializer_list<Station *> stops) {
+		auto *plan = Create(name, OrderListID::Invalid(), false);
+		for (auto *stop : stops) {
+			Order order;
+			order.MakeGoToStation(stop->index);
+			plan->GetOrderVector().push_back(order);
+		}
+		plan->RecalculateDerivedCounters();
+		return plan;
+	};
+	auto *plan = make_plan("Main", {from, nearby, far});
+	auto *train = AttachTrain(plan);
+	train->cargo_type = pax;
+	train->cargo_cap = 20;
+	train->vehstatus.Reset(VehState::Stopped);
+	train->cur_real_order_index = 0;
+
+	/* A local service can be visible to the live replay before it appears
+	 * in the station's cached itinerary search. */
+	PassengerServices feeder_only(nullptr, true);
+	auto *local = make_plan("Local", {nearby, dest});
+	auto *bus = RoadVehicle::Create();
+	bus->SetFrontEngine();
+	bus->owner = owner;
+	bus->orders = local;
+	local->AssignVehicle(bus);
+	bus->cargo_type = pax;
+	bus->cargo_cap = 2;
+	bus->vehstatus.Reset(VehState::Stopped);
+	bus->cur_real_order_index = 0;
+	auto &hint = nearby->passenger_routes[dest->index];
+	hint.destination = dest->index;
+	hint.legs = 1;
+	hint.vehicle[0] = bus->index;
+	hint.schedule[0] = local->index;
+	hint.board[0] = 0;
+	hint.leave[0] = 1;
+
+	PassengerTicket ticket;
+	ticket.train = train->index;
+	ticket.schedule = plan->index;
+	ticket.call = 0;
+	ticket.alight = far->index;
+	ticket.untimed = true;
+	StationID expected = far->index;
+	uint count = 2;
+	SECTION("Recurring rail service with room") {
+		auto *rail = AttachTrain(local);
+		rail->cargo_type = pax;
+		rail->cargo_cap = 5;
+		rail->vehstatus.Reset(VehState::Stopped);
+		rail->cur_real_order_index = 0;
+		hint.vehicle[0] = rail->index;
+		expected = nearby->index;
+	}
+	SECTION("Recurring bus with room") { expected = nearby->index; }
+	SECTION("Next train circuit") { ticket.visit = 1; expected = nearby->index; }
+	SECTION("Known time") { ticket.untimed = false; }
+	AutoRestoreBackup clock(_settings_game.game_time.ticks_per_minute, AutoRestoreBackupNoNewValueTag{});
+	SECTION("Timed graph feeder") {
+		_settings_game.game_time.ticks_per_minute = 1;
+		ticket.untimed = false;
+		auto timetable = [](OrderList *list, uint travel, uint wait) {
+			for (Order &order : list->GetOrderVector()) {
+				order.SetTravelTime(travel);
+				order.SetTravelTimetabled(true);
+				order.SetWaitTime(wait);
+				order.SetWaitTimetabled(true);
+			}
+			list->RecalculateDerivedCounters();
+		};
+		timetable(plan, 20, 10);
+		timetable(local, 80, 80);
+		SECTION("Board the clocked local after the transfer margin") { expected = nearby->index; }
+		SECTION("A recurring local outlasts the selling window") {
+			timetable(plan, 1000, 10);
+			expected = nearby->index;
+		}
+		SECTION("No forecast for a local after the feeder arrives") {
+			timetable(plan, 1000, 10);
+			local->GetOrderVector()[1].SetTravelTime(0);
+			local->GetOrderVector()[1].SetTravelTimetabled(false);
+		}
+		SECTION("Do not rely on a full repeat") {
+			timetable(plan, 1000, 10);
+			PassengerSeatInventory::ForTick().Use(bus->index, 0, 1, dest->index, 2);
+		}
+		SECTION("Keep the original interchange if it has an alternative") { connect(far, dest); }
+		SECTION("Keep the party together") { count = 3; }
+		CHECK(!ticket.untimed);
+	}
+	SECTION("Prohibited alighting") { plan->GetOrderVector()[1].SetUnloadType(OrderUnloadType::NoUnload); }
+	SECTION("No local service") { bus->vehstatus.Set(VehState::Stopped); }
+	SECTION("Cannot board") { local->GetOrderVector()[0].SetLoadType(OrderLoadType::NoLoad); }
+	SECTION("Insufficient room") { count = 3; }
+	SECTION("Full on the next occurrence") {
+		PassengerSeatInventory::ForTick().Use(bus->index, 0, 1, dest->index, 2);
+	}
+	SECTION("Same train cannot provide its own onward connection") {
+		hint.vehicle[0] = train->index;
+		hint.schedule[0] = plan->index;
+		hint.board[0] = 1;
+		hint.leave[0] = 2;
+	}
+	SECTION("Stale service") { hint.schedule[0] = plan->index; }
+	SECTION("Wrong direction") { hint.board[0] = 1; hint.leave[0] = 0; }
+	SECTION("Other shortest path") {
+		auto *other = make_station(30);
+		connect(far, other);
+		connect(other, dest);
+	}
+	SECTION("Direct from original interchange") { connect(far, dest); }
+	SECTION("Potential timed alternative") { far->passenger_routes[dest->index] = hint; }
+	SECTION("Recheck a retained feeder without selling another seat") {
+		if (!station_sale) return;
+		auto clear_packets = scope_guard([] {
+			_cargopacket_pool.CleanPool();
+			ClearCargoPacketDeferredPayments();
+		});
+		auto *source = make_station(7);
+		auto *packet = CargoPacket::Create(uint16_t{2}, uint16_t{0}, source->index, source->xy, Money{0});
+		packet->passenger_destination = dest->index;
+		packet->through_fare = 1234;
+		ticket.capacity = 20;
+		ticket.reviewed = true;
+		expected = nearby->index;
+		bool complete = false;
+		SECTION("Shorten a proven return") {}
+		SECTION("Keep a complete itinerary") { complete = true; expected = far->index; }
+		SECTION("Do not change a quoted journey") { ticket.quoted_fare = 1234; expected = far->index; }
+		SECTION("No connecting seats") { bus->cargo_cap = 1; expected = far->index; }
+		packet->SetPassengerTicket(ticket);
+		PassengerBoarding sale(from->index, true);
+		REQUIRE(sale.IsTicketValid(ticket, dest->index));
+		if (complete) {
+			sale.services.emplace();
+		} else {
+			sale.services.emplace(std::move(feeder_only));
+		}
+		REQUIRE(sale.services->HasItinerary(from->index, dest->index) == complete);
+		REQUIRE(sale.EarlierInterchange(ticket, source->index, dest->index, 2) == (bus->cargo_cap < 2 ? far->index : nearby->index));
+		REQUIRE(sale.CheckTicket(*packet, true) == nullptr);
+		CHECK(packet->ticket.alight == expected);
+		CHECK(packet->ticket.train == ticket.train);
+		CHECK(packet->ticket.visit == ticket.visit);
+		CHECK(packet->through_fare == 1234);
+		CHECK(packet->Count() == 2);
+		CHECK(sale.inventory.Room(train->index, 0, 0, nearby->index) == 18);
+		CHECK(sale.inventory.Room(train->index, 1, 0, far->index) == (expected == nearby->index ? 20 : 18));
+		CHECK(sale.inventory.Retained(*packet) == 2);
+		const auto revision = sale.inventory.Revision();
+		REQUIRE(sale.CheckTicket(*packet, true) == nullptr);
+		CHECK(sale.inventory.Revision() == revision);
+		PassengerSeatInventory rebuilt;
+		CHECK(rebuilt.Room(train->index, 0, 0, nearby->index) == sale.inventory.Room(train->index, 0, 0, nearby->index));
+		CHECK(rebuilt.Room(train->index, 1, 0, far->index) == sale.inventory.Room(train->index, 1, 0, far->index));
+		return;
+	}
+	PassengerBoarding boarding(from->index, station_sale);
+	CHECK(boarding.EarlierInterchange(ticket, StationID::Invalid(), dest->index, count) == expected);
+	CHECK(boarding.EarlierInterchange(ticket, nearby->index, dest->index, count) == far->index);
+	if (expected == nearby->index) {
+		CHECK(boarding.EarlierInterchange(ticket, StationID::Invalid(), dest->index, 30) == far->index);
+		CHECK(boarding.EarlierInterchange(ticket, StationID::Invalid(), dest->index, count) == nearby->index);
+		if (station_sale) CHECK(boarding.feeder_stops.size() == 1);
+	}
+	CHECK(ticket.alight == far->index);
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger loading - planned bus transfers use the actual bus route")
+{
+	SetupCargoForClimate(LandscapeType::Temperate);
+	const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
+	REQUIRE(pax != INVALID_CARGO);
+	AutoRestoreBackup tickets(_settings_game.linkgraph.passenger_ticketing, true);
+	AutoRestoreBackup distribution(_settings_game.linkgraph.distribution_per_cargo[pax], DistributionType::Symmetric);
+	AutoRestoreBackup fares(_settings_game.linkgraph.passenger_through_fares, false);
+	AllocateMap(64, 64);
+	auto cleanup = scope_guard([] {
+		PassengerServices::ClearTickTimetable();
+		_vehicle_pool.CleanPool();
+		_station_pool.CleanPool();
+		_cargopacket_pool.CleanPool();
+		DeallocateMap();
+	});
+	Station *station = Station::Create(TileXY(10, 10));
+	station->facilities.Set(StationFacility::BusStop);
+	station->owner = owner;
+	const StationID via = Station::Create(TileXY(12, 10))->index;
+	const StationID to = Station::Create(TileXY(15, 10))->index;
+	const StationID destination = Station::Create(TileXY(20, 10))->index;
+	OrderList *plan = Create("Connecting bus", OrderListID::Invalid(), false);
+	for (StationID stop : {station->index, via, to}) {
+		Order order;
+		order.MakeGoToStation(stop);
+		plan->GetOrderVector().push_back(order);
+	}
+	plan->RecalculateDerivedCounters();
+	RoadVehicle *bus = RoadVehicle::Create();
+	bus->SetFrontEngine();
+	bus->owner = owner;
+	bus->orders = plan;
+	plan->AssignVehicle(bus);
+	bus->cargo_type = pax;
+	bus->cargo_cap = 3;
+	bus->cur_real_order_index = 0;
+	bus->current_order.MakeLoading(true);
+	bus->last_station_visited = station->index;
+
+	PassengerTicket ticket;
+	ticket.reviewed = true;
+	ticket.rebooking = PassengerRebooking::Bus;
+	ticket.bus_via = via;
+	ticket.alight = to;
+	bool eligible = false;
+	SECTION("Transfer despite a different distribution hop") { eligible = true; }
+	SECTION("Opposite direction") { ticket.bus_via = to; }
+	SECTION("Unserved transfer stop") { ticket.alight = destination; }
+	SECTION("No alighting") { plan->GetOrderVector()[2].SetUnloadType(OrderUnloadType::NoUnload); }
+	SECTION("No boarding") { plan->GetOrderVector()[0].SetLoadType(OrderLoadType::NoLoad); }
+	SECTION("No confirmed bus plan") { ticket.rebooking = PassengerRebooking::Connection; }
+
+	auto &queue = station->goods[pax].CreateData().cargo;
+	auto *packet = CargoPacket::Create(uint16_t{5}, uint16_t{0}, station->index, station->xy, Money{0});
+	packet->passenger_destination = destination;
+	packet->SetPassengerTicket(ticket);
+	queue.Append(packet, destination);
+	const std::array<StationID, 1> next{via};
+	PassengerBoarding boarding(station->index);
+	if (ticket.rebooking == PassengerRebooking::Bus) CHECK(CanBoardPassengerBus(*bus, ticket, pax, ticket.alight == destination) == eligible);
+	const uint expected = eligible ? 3 : 0;
+	CHECK(queue.Load(bus->cargo_cap, &bus->cargo, next, station->xy, bus, &boarding) == expected);
+	CHECK(bus->cargo.StoredCount() == expected);
+	CHECK(queue.AvailableCount() == 5 - expected);
+	CHECK(queue.ReservedCount() == 0);
+	if (bus->cargo.StoredCount() != 0) {
+		const CargoPacket *aboard = bus->cargo.Packets()->front();
+		CHECK(aboard->passenger_destination == destination);
+		CHECK(aboard->passenger_alight == to);
+	}
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger tickets - shared plans distinguish repeated stops with capacity only in the rear")
+{
+	const bool timed = GENERATE(false, true);
+	SetupCargoForClimate(LandscapeType::Temperate);
+	const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
+	REQUIRE(pax != INVALID_CARGO);
+	AutoRestoreBackup fares(_settings_game.linkgraph.passenger_through_fares, false);
+	AllocateMap(64, 64);
+	auto cleanup = scope_guard([] {
+		PassengerServices::ClearTickTimetable();
+		_vehicle_pool.CleanPool();
+		_station_pool.CleanPool();
+		_cargopacket_pool.CleanPool();
+		DeallocateMap();
+	});
+	Station *from = Station::Create(TileXY(10, 10));
+	Station *first = Station::Create(TileXY(15, 10));
+	Station *second = Station::Create(TileXY(20, 10));
+	OrderList *plan = Create("Repeated platform", OrderListID::Invalid(), false);
+	for (Station *st : {from, first, from, second}) {
+		st->owner = owner;
+		st->facilities.Set(StationFacility::Train);
+		Order order;
+		order.MakeGoToStation(st->index);
+		if (timed) {
+			order.SetTravelTime(20);
+			order.SetTravelTimetabled(true);
+		}
+		plan->GetOrderVector().push_back(order);
+	}
+	plan->RecalculateDerivedCounters();
+	for (uint i = 0; i < 3; ++i) {
+		Train *engine = AttachTrain(plan);
+		engine->vehstatus.Reset(VehState::Stopped);
+		engine->cur_real_order_index = 0;
+		engine->cargo_cap = 0;
+		Train *coach = Train::Create();
+		coach->SetWagon();
+		coach->owner = owner;
+		coach->cargo_type = pax;
+		coach->cargo_cap = 20;
+		engine->SetNext(coach);
+	}
+	auto *packet = CargoPacket::Create(uint16_t{1}, uint16_t{0}, from->index, from->xy, Money{0});
+	packet->passenger_destination = second->index;
+	from->goods[pax].CreateData().cargo.Append(packet, second->index);
+	PassengerServices::ClearTickTimetable();
+	PassengerServices services;
+	const auto outbound = services.Choose(from->index, first->index);
+	const auto returning = services.Choose(from->index, second->index);
+	REQUIRE(outbound.train != VehicleID::Invalid());
+	REQUIRE(returning.train != VehicleID::Invalid());
+	CHECK(outbound.board_order == 0);
+	CHECK(returning.board_order == 2);
+	CHECK(returning.schedule == plan->index);
+	const auto leg = services.Choose(from->index, second->index, nullptr, true);
+	CHECK(leg.train != VehicleID::Invalid());
+	CHECK(leg.board_order == 2);
+}
 
 TEST_CASE_METHOD(ScheduleGroupFixture, "Schedule groups - hierarchy and command preflight")
 {
@@ -918,4 +1596,222 @@ TEST_CASE_METHOD(ScheduleGroupFixture, "LinkGraph separates cargo by policies ac
 	CHECK(capacity(a, b, cargo1) == 30);
 	CHECK(capacity(b, d, cargo1) == 30);
 	CHECK(capacity(a, d, cargo1) == 0);
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger forecast - measured timetable edits invalidate that order list's plan")
+{
+	SetupCargoForClimate(LandscapeType::Temperate);
+	const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
+	REQUIRE(pax != INVALID_CARGO);
+	AutoRestoreBackup through_fares(_settings_game.linkgraph.passenger_through_fares, false);
+	AutoRestoreBackup route_fares(_settings_game.linkgraph.passenger_route_fares, false);
+	PassengerServices::ClearTickTimetable();
+	auto cleanup = scope_guard([] { PassengerServices::ClearTickTimetable(); });
+
+	OrderList *plan = Create("Measured leg", OrderListID::Invalid(), false);
+	Order first, second;
+	first.MakeGoToStation(StationID{123});
+	second.MakeGoToStation(StationID{124});
+	plan->GetOrderVector() = {first, second};
+	plan->RecalculateDerivedCounters();
+
+	Train *train = AttachTrain(plan);
+	train->SetPrimary(train);
+	train->engine_type = EngineID::Invalid();
+	train->cargo_type = pax;
+	train->cargo_cap = 20;
+	train->cur_real_order_index = 0;
+	train->cur_implicit_order_index = 0;
+	train->cur_timetable_order_index = 0;
+	train->current_order = *plan->GetOrderAt(0);
+	train->vehicle_flags.Set(VehicleFlag::TimetableStarted);
+	train->current_order_time = 60;
+
+	const auto before = ForecastPassengerVehicle(*train, pax);
+	REQUIRE(before.has_value());
+	REQUIRE(IsPassengerForecastPlanCached(plan->index));
+
+	UpdateVehicleTimetable(train, true);
+	const TimetableTicks measured = plan->GetOrderAt(0)->GetTravelTime();
+	REQUIRE(measured > 0);
+	CHECK_FALSE(IsPassengerForecastPlanCached(plan->index));
+
+	const auto after = ForecastPassengerVehicle(*train, pax);
+	REQUIRE(after.has_value());
+	CHECK(IsPassengerForecastPlanCached(plan->index));
+	REQUIRE(!after->calls.empty());
+	CHECK(after->calls[0].arrival == measured);
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger forecast - invalidating a referenced schedule rebuilds its roots but keeps unrelated plans")
+{
+	const bool isolated = GENERATE(false, true);
+	SetupCargoForClimate(LandscapeType::Temperate);
+	const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
+	REQUIRE(pax != INVALID_CARGO);
+	AutoRestoreBackup through_fares(_settings_game.linkgraph.passenger_through_fares, false);
+	AutoRestoreBackup route_fares(_settings_game.linkgraph.passenger_route_fares, false);
+	PassengerServices::ClearTickTimetable();
+	auto cleanup = scope_guard([] { PassengerServices::ClearTickTimetable(); });
+
+	OrderList *a = Create("Root A", OrderListID::Invalid(), false);
+	OrderList *b = Create("Middle B", OrderListID::Invalid(), false);
+	OrderList *c = Create("Target C", OrderListID::Invalid(), false);
+	OrderList *z = Create("Unrelated Z", OrderListID::Invalid(), false);
+
+	Order stop_a, stop_b, stop_c1, stop_c2, stop_z;
+	stop_a.MakeGoToStation(StationID{123});
+	stop_b.MakeGoToStation(StationID{124});
+	stop_c1.MakeGoToStation(StationID{125});
+	stop_c2.MakeGoToStation(StationID{126});
+	stop_c2.SetTravelTime(100);
+	stop_c2.SetTravelTimetabled(true);
+	stop_z.MakeGoToStation(StationID{127});
+	Order exec_b, exec_c;
+	exec_b.MakeExecuteSchedule();
+	exec_b.SetDestination(b->index);
+	exec_c.MakeExecuteSchedule();
+	exec_c.SetDestination(c->index);
+	a->GetOrderVector() = {stop_a, exec_b, stop_b};
+	b->GetOrderVector() = {exec_c};
+	c->GetOrderVector() = {stop_c1, stop_c2};
+	z->GetOrderVector() = {stop_z};
+	for (OrderList *list : {a, b, c, z}) list->RecalculateDerivedCounters();
+
+	Train *train_a = AttachTrain(a);
+	Train *train_b = AttachTrain(b);
+	Train *train_z = AttachTrain(z);
+	for (Train *train : {train_a, train_b, train_z}) {
+		train->SetPrimary(train);
+		train->cargo_type = pax;
+		train->cargo_cap = 20;
+		train->cur_real_order_index = 0;
+		train->cur_implicit_order_index = 0;
+	}
+
+	const auto baseline = ForecastPassengerVehicle(*train_a, pax, isolated);
+	REQUIRE(baseline.has_value());
+	REQUIRE(baseline->calls.size() >= 2);
+	const int64_t old_arrival = baseline->calls[1].arrival;
+	REQUIRE(ForecastPassengerVehicle(*train_b, pax, isolated).has_value());
+	REQUIRE(ForecastPassengerVehicle(*train_z, pax, isolated).has_value());
+	REQUIRE(IsPassengerForecastPlanCached(a->index, isolated));
+	REQUIRE(IsPassengerForecastPlanCached(b->index, isolated));
+	REQUIRE(IsPassengerForecastPlanCached(z->index, isolated));
+	REQUIRE(IsPassengerForecastExecutedPlanCached(b->index, isolated));
+	REQUIRE(IsPassengerForecastExecutedPlanCached(c->index, isolated));
+
+	/* Edit C's measured timing and notify through the targeted invalidation. */
+	Order *changed = c->GetOrderAt(1);
+	changed->SetTravelTime(300);
+	changed->SetTravelTimetabled(true);
+	PassengerServices::InvalidateOrderListTimings(c->index);
+
+	CHECK_FALSE(IsPassengerForecastPlanCached(a->index, isolated));
+	CHECK_FALSE(IsPassengerForecastPlanCached(b->index, isolated));
+	CHECK_FALSE(IsPassengerForecastExecutedPlanCached(b->index, isolated));
+	CHECK_FALSE(IsPassengerForecastExecutedPlanCached(c->index, isolated));
+	CHECK(IsPassengerForecastPlanCached(z->index, isolated));
+
+	const auto rebuilt = ForecastPassengerVehicle(*train_a, pax, isolated);
+	REQUIRE(rebuilt.has_value());
+	REQUIRE(rebuilt->calls.size() >= 2);
+	CHECK(rebuilt->calls[1].arrival == old_arrival + 200);
+	CHECK(IsPassengerForecastPlanCached(a->index, isolated));
+	CHECK(IsPassengerForecastExecutedPlanCached(b->index, isolated));
+	CHECK(IsPassengerForecastExecutedPlanCached(c->index, isolated));
+	CHECK(IsPassengerForecastPlanCached(z->index, isolated));
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger forecast - order list id reuse sees no stale plan or route distance")
+{
+	SetupCargoForClimate(LandscapeType::Temperate);
+	const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
+	REQUIRE(pax != INVALID_CARGO);
+	AutoRestoreBackup through_fares(_settings_game.linkgraph.passenger_through_fares, false);
+	AutoRestoreBackup route_fares(_settings_game.linkgraph.passenger_route_fares, false);
+	PassengerServices::ClearTickTimetable();
+	auto cleanup = scope_guard([] { PassengerServices::ClearTickTimetable(); });
+
+	Order first, second;
+	first.MakeGoToStation(StationID{123});
+	second.MakeGoToStation(StationID{124});
+	second.SetTravelTime(50);
+	second.SetTravelTimetabled(true);
+	Train *train = Train::Create();
+	train->SetEngine();
+	train->SetFrontEngine();
+	train->SetPrimary(train);
+	train->owner = owner;
+	train->cargo_type = pax;
+	train->cargo_cap = 20;
+	OrderList *old_list = OrderList::Create(std::vector<Order>{first, second}, train);
+	train->orders = old_list;
+	train->primary_order = old_list->index;
+	const OrderListID reused_id = old_list->index;
+	REQUIRE(ForecastPassengerVehicle(*train, pax).has_value());
+	REQUIRE(IsPassengerForecastPlanCached(reused_id));
+	PassengerServices::PrimeRouteDistancesForTest(reused_id, false);
+	PassengerServices::PrimeRouteDistancesForTest(reused_id, true);
+	REQUIRE(PassengerServices::IsRouteDistanceCached(reused_id, false));
+	REQUIRE(PassengerServices::IsRouteDistanceCached(reused_id, true));
+
+	/* Simulate a runtime free and reuse of the same OrderListID with new timings. */
+	train->orders = nullptr;
+	train->primary_order = OrderListID::Invalid();
+	old_list->FreeChain(false);
+	Order fresh_first, fresh_second;
+	fresh_first.MakeGoToStation(StationID{125});
+	fresh_second.MakeGoToStation(StationID{126});
+	fresh_second.SetTravelTime(400);
+	fresh_second.SetTravelTimetabled(true);
+	OrderList *fresh = OrderList::CreateAtIndex(reused_id, std::vector<Order>{fresh_first, fresh_second}, train);
+	REQUIRE(fresh->index == reused_id);
+	train->orders = fresh;
+	train->primary_order = fresh->index;
+
+	PassengerServices::InvalidateOrderListTimings(reused_id);
+	CHECK_FALSE(IsPassengerForecastPlanCached(reused_id));
+	CHECK_FALSE(PassengerServices::IsRouteDistanceCached(reused_id, false));
+	CHECK_FALSE(PassengerServices::IsRouteDistanceCached(reused_id, true));
+	const auto rebuilt = ForecastPassengerVehicle(*train, pax);
+	REQUIRE(rebuilt.has_value());
+	REQUIRE(rebuilt->calls.size() >= 2);
+	CHECK(rebuilt->calls[1].arrival == 400);
+	CHECK(IsPassengerForecastPlanCached(reused_id));
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger seat inventory refreshes capacity after a runtime consist change")
+{
+	SetupCargoForClimate(LandscapeType::Temperate);
+	const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
+	REQUIRE(pax != INVALID_CARGO);
+	AllocateMap(64, 64);
+	auto cleanup = scope_guard([] {
+		PassengerSeatInventory::ClearTick();
+		_vehicle_pool.CleanPool();
+		_engine_pool.CleanPool();
+		DeallocateMap();
+	});
+	REQUIRE(Engine::CanAllocateItem());
+	Engine *engine = Engine::Create(VehicleType::Train, 0);
+	engine->VehInfo<RailVehicleInfo>().capacity = 40;
+	engine->info.cargo_type = pax;
+	Train *train = Train::Create();
+	train->SetEngine();
+	train->SetFrontEngine();
+	train->SetPrimary(train);
+	train->owner = owner;
+	train->engine_type = engine->index;
+	train->cargo_type = pax;
+	train->cargo_cap = 7;
+	train->tile = TileXY(10, 10);
+	train->track = TRACK_BIT_X;
+	train->gcache.cached_veh_length = VEHICLE_LENGTH;
+	PassengerSeatInventory &seats = PassengerSeatInventory::ForTick();
+	REQUIRE(seats.Capacity(*train) == 7);
+
+	train->ConsistChanged(CCF_COUPLE);
+	CHECK(train->cargo_cap == 40);
+	CHECK(seats.Capacity(*train) == 40);
 }

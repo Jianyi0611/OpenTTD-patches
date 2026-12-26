@@ -9,6 +9,8 @@
 
 #include "stdafx.h"
 #include "train.h"
+#include "buried_rail_depot.h"
+#include "underground_road.h"
 #include "train_settings.h"
 #include "roadveh.h"
 #include "depot_map.h"
@@ -371,15 +373,33 @@ bool GroundVehicle<T, Type>::IsChainInDepot() const
 	static_assert(to_underlying(TransportType::Rail) == to_underlying(VehicleType::Train));
 	static_assert(to_underlying(TransportType::Road) == to_underlying(VehicleType::Road));
 	if (v->cur_speed != 0) return false;
+	if constexpr (Type == VehicleType::Train) {
+		if (v->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) {
+			const auto *workshop = GetShelteredBuriedRailDepot(*v);
+			if (workshop == nullptr) return false;
+			for (v = v->Next(); v != nullptr; v = v->Next()) {
+				if (GetShelteredBuriedRailDepot(*v) != workshop) return false;
+			}
+			return true;
+		}
+	} else if constexpr (Type == VehicleType::Road) {
+		if (v->buried_level != INT16_MIN) {
+			const auto *workshop = GetShelteredBuriedRoadDepot(*v);
+			if (workshop == nullptr) return false;
+			for (v = v->Next(); v != nullptr; v = v->Next()) {
+				if (GetShelteredBuriedRoadDepot(*v) != workshop) return false;
+			}
+			return true;
+		}
+	}
 	bool depot = IsDepotTypeTile(v->tile, (TransportType)Type);
-	if constexpr (Type == VehicleType::Train) depot |= v->GetBuriedDepot() != nullptr;
 	if (!depot) return false;
 
 	/* Check whether the rest is also already trying to enter the depot. */
 	for (; v != nullptr; v = v->Next()) {
 		if (!v->T::IsInDepot() || v->tile != this->tile) return false;
 		if constexpr (Type == VehicleType::Train) {
-			if (v->z_pos != this->z_pos) return false;
+			if (v->z_pos != this->z_pos || v->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) return false;
 		}
 	}
 

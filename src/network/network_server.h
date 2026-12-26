@@ -13,6 +13,7 @@
 #include "network_internal.h"
 #include "core/tcp_listen.h"
 #include "../core/pool_type.hpp"
+#include "../derived_state_digest.h"
 #include <optional>
 
 class ServerNetworkGameSocketHandler;
@@ -47,6 +48,8 @@ protected:
 	NetworkRecvStatus ReceiveClientSetName(Packet &p) override;
 	NetworkRecvStatus ReceiveClientQuit(Packet &p) override;
 	NetworkRecvStatus ReceiveClientError(Packet &p) override;
+	NetworkRecvStatus ReceiveClientDebugAccess(Packet &p) override;
+	NetworkRecvStatus ReceiveClientDebugControl(Packet &p) override;
 	NetworkRecvStatus ReceiveClientDesyncLog(Packet &p) override;
 	NetworkRecvStatus ReceiveClientDesyncMessage(Packet &p) override;
 	NetworkRecvStatus ReceiveClientDesyncSyncData(Packet &p) override;
@@ -87,17 +90,26 @@ public:
 	uint8_t lag_test = 0;                         ///< Byte used for lag-testing the client
 	uint8_t last_token = 0;                       ///< The last random token we did send to verify the client is listening
 	uint32_t last_token_frame = 0;                ///< The last frame we received the right token
+	uint lag_floor = 0;                           ///< Lowest round-trip frame lag seen from this client, used to separate RTT from backlog.
+	bool lag_floor_valid = false;                 ///< Whether lag_floor has been initialised from a client ACK.
+	uint8_t lag_floor_age = 0;                    ///< ACKs since lag_floor was set, for the periodic probe of a lower delay.
 	ClientStatus status = ClientStatus::Inactive; ///< Status of this client
 	OutgoingCommandQueue outgoing_queue{};        ///< The command-queue awaiting delivery; conceptually more a bucket to gather commands in, after which the whole bucket is sent to the client.
 	size_t receive_limit = 0;                     ///< Amount of bytes that we can receive at this moment
 	bool settings_authed = false;                 ///< Authorised to control all game settings
 	bool supports_zstd = false;                   ///< Client supports zstd compression
+	bool join_cache_sync_enqueued = false;        ///< Whether the cache-sync command was posted before the snapshot.
+	bool join_cache_sync_pending = false;         ///< Whether the snapshot is waiting for the cache-sync command to execute.
+	uint32_t join_cache_sync_target_frame = 0;    ///< Frame at which the posted cache-sync command executes.
+	uint32_t join_cache_sync_start_frame = 0;     ///< Frame at which the cache-sync command was posted.
 
 	std::shared_ptr<struct PacketWriter> savegame = nullptr; ///< Writer used to write the savegame.
 	NetworkAddress client_address{}; ///< IP-address of the client (so they can be banned)
 
 	std::string desync_log;
 	std::string desync_frame_info;
+	DerivedStateDigest join_state_digest{}; ///< Derived-state digest at the moment the map snapshot was taken.
+	bool join_state_digest_valid = false;   ///< Whether join_state_digest was recorded for the current map.
 
 	uint rcon_auth_failures = 0;
 	uint settings_auth_failures = 0;
@@ -118,6 +130,7 @@ public:
 	NetworkRecvStatus SendQuit(ClientID client_id);
 	NetworkRecvStatus SendShutdown();
 	NetworkRecvStatus SendNewGame();
+	NetworkRecvStatus SendDebugAccess(DebugAccessReply result);
 	NetworkRecvStatus SendRConResult(uint16_t colour, std::string_view command);
 	NetworkRecvStatus SendRConDenied();
 	NetworkRecvStatus SendMove(ClientID client_id, CompanyID company_id);
@@ -173,6 +186,10 @@ private:
 	uint32_t join_phase_start_frame = 0; ///< Start of map processing or of catch-up, whichever is current.
 };
 
+void NetworkDebugConfigure(std::string_view password);
+void NetworkDebugReset();
+void NetworkDebugServerStatus(bool list);
+bool NetworkDebugRevoke(ClientID id);
 void NetworkServer_Tick(bool send_frame);
 void ChangeNetworkRestartTime(bool reset);
 void NetworkServerSetCompanyPassword(CompanyID company_id, std::string_view password, bool already_hashed = true);

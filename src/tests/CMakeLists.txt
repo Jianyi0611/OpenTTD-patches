@@ -2,6 +2,7 @@ add_test_files(
     airport_conversion.cpp
     aircraft_reservations.cpp
     alternating_iterator.cpp
+    audit_regressions.cpp
     bitmath_func.cpp
     command.cpp
     blueprint.cpp
@@ -10,6 +11,7 @@ add_test_files(
     format_target.cpp
     history_func.cpp
     landscape_partial_pixel_z.cpp
+    linkgraph_incremental_mcf.cpp
     math_func.cpp
     orderlist_groups.cpp
     mock_environment.h
@@ -30,5 +32,8 @@ add_test_files(
     test_window_desc.cpp
     tilearea.cpp
     train_decouple.cpp
+    underground_conversion.cpp
+    underground_reservations.cpp
+    underground_undo.cpp
     utf8.cpp
 )

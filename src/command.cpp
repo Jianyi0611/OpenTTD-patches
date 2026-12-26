@@ -15,6 +15,7 @@
 #include "command_settings_type.h"
 #include "command_table.h"
 #include "blueprint.h"
+#include "passenger_journey.h"
 #include "network/network_type.h"
 #include "network/network.h"
 #include "genworld.h"
@@ -252,6 +253,16 @@ bool IsCorrectCommandPayloadType(Commands cmd, const CommandPayloadBase &payload
 }
 
 static int _docommand_recursive = 0;
+static bool _command_from_network_queue = false;
+
+/**
+ * Whether the command currently being executed was received from the network command queue.
+ * @return true if the execution originates from NetworkExecuteLocalCommandQueue().
+ */
+bool IsCommandExecutedFromNetworkQueue()
+{
+	return _command_from_network_queue;
+}
 
 /**
  * This function executes a given command with the parameters from the command payload.
@@ -571,7 +582,10 @@ CommandCost DoCommandPInternal(Commands cmd, TileIndex tile, const CommandPayloa
 	/* Prevent recursion; it gives a mess over the network */
 	assert(_docommand_recursive == 0);
 	_docommand_recursive = 1;
-	auto guard = scope_guard([]() {
+	const bool prev_from_network_queue = _command_from_network_queue;
+	if (intl_flags & DCIF_NETWORK_COMMAND) _command_from_network_queue = true;
+	auto guard = scope_guard([prev_from_network_queue]() {
+		_command_from_network_queue = prev_from_network_queue;
 		_docommand_recursive = 0;
 	});
 
@@ -697,9 +711,16 @@ CommandCost DoCommandPInternal(Commands cmd, TileIndex tile, const CommandPayloa
 	/* Blueprint patch: close the undo step this command opened. */
 	EndBlueprintUndoGroup(res2.Succeeded());
 	/* Only real, executed route edits affect journey choices on all peers.
-	 * Running a GUI estimate must never discard the simulation's itineraries. */
-	if (res2.Succeeded() && (command.type == CommandType::RouteManagement || command.type == CommandType::VehicleManagement)) {
-		for (Station *station : Station::Iterate()) station->passenger_routes.clear();
+	 * Running a GUI estimate must never discard the simulation's itineraries.
+	 * Destination removals invalidate the structure themselves.
+	 * Consist, refit and sell commands change a vehicle's capacity and seats,
+	 * so they must also discard the cached journey plans. */
+	if (res2.Succeeded() && (command.type == CommandType::RouteManagement || command.type == CommandType::VehicleManagement || command.type == CommandType::VehicleConstruction)) {
+		for (Station *station : Station::Iterate()) {
+			station->passenger_routes.clear();
+			station->passenger_misses.clear();
+		}
+		PassengerServices::ClearTickTimetable();
 	}
 
 	if (cmd == Commands::CompanyControl) {

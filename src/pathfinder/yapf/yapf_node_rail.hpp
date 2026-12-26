@@ -71,6 +71,7 @@ struct CYapfRailSegment {
 	TileIndex last_tile = INVALID_TILE;
 	Trackdir last_td = INVALID_TRACKDIR;
 	int cost = -1;
+	uint16_t station_tiles = 0; ///< Terminal station pieces included in the cached pass-through cost.
 	TileIndex last_signal_tile = INVALID_TILE;
 	Trackdir last_signal_td = INVALID_TRACKDIR;
 	EndSegmentReasons end_segment_reason{};
@@ -135,6 +136,7 @@ struct CYapfRailNodeT : CYapfNodeT<NodeKey, CYapfRailNodeT<NodeKey>> {
 
 	TileIndex underground_entrance, underground_exit;
 	uint underground_distance;
+	uint underground_signal_end; ///< Nonzero only for an edge ending before a real underground signal.
 	uint64_t underground_penalty;
 	CYapfRailSegment  *segment;
 	uint16_t          num_signals_passed;
@@ -162,7 +164,7 @@ struct CYapfRailNodeT : CYapfNodeT<NodeKey, CYapfRailNodeT<NodeKey>> {
 		}
 		this->segment = nullptr;
 		this->underground_entrance = this->underground_exit = INVALID_TILE;
-		this->underground_distance = 0;
+		this->underground_distance = this->underground_signal_end = 0;
 		this->underground_penalty = 0;
 		if (parent == nullptr) {
 			this->num_signals_passed                   = 0;

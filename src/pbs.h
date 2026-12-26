@@ -10,6 +10,7 @@
 #ifndef PBS_H
 #define PBS_H
 
+#include <functional>
 #include <vector>
 #include "tile_type.h"
 #include "direction_type.h"
@@ -28,6 +29,7 @@ struct PortalExitReservationAttempt {
 	void Commit() { this->committed = true; }
 	static void Record(const Train *owner, TileIndex tile, Trackdir td);
 	static void Forget(TileIndex tile, Track track);
+	static bool IsActive() { return current != nullptr; }
 
 private:
 	static PortalExitReservationAttempt *current;
@@ -37,8 +39,8 @@ private:
 	bool committed = false;
 };
 
-void SetRailStationPlatformReservation(TileIndex start, DiagDirection dir, bool b);
-bool IsRailStationPlatformFree(const Train *v, TileIndex start, DiagDirection dir);
+void SetRailStationPlatformReservation(TileIndex start, Trackdir td, bool b);
+bool IsRailStationPlatformFree(const Train *v, TileIndex start, Trackdir td);
 
 bool TryReserveRailTrack(TileIndex tile, Track t, bool trigger_stations = true);
 bool TryReserveRailTrackdir(const Train *v, TileIndex tile, Trackdir td, bool trigger_stations = true);
@@ -134,10 +136,10 @@ struct TrainReservationLookAhead {
 		return this->reservation_end_position - (this->tunnel_bridge_reserved_tiles * TILE_SIZE);
 	}
 
-	void AddStation(int tiles, StationID id, int16_t z_pos)
+	void AddStation(int length, StationID id, int16_t z_pos)
 	{
 		int32_t end = this->RealEndPosition();
-		this->items.push_back({ end, end + (((int32_t)TILE_SIZE) * tiles), z_pos, id.base(), 0, TRLIT_STATION });
+		this->items.push_back({ end, end + length, z_pos, id.base(), 0, TRLIT_STATION });
 	}
 
 	void AddReverse(int16_t z_pos)
@@ -196,13 +198,15 @@ bool ValidateLookAhead(const Train *v);
 PBSTileInfo FollowTrainReservation(const Train *v, Vehicle **train_on_res = nullptr, FollowTrainReservationFlags flags = {});
 
 /** Find a foreign consist standing on the train's reserved path. */
-Train *FindForeignTrainOnReservation(const Train *v);
+Train *FindForeignTrainOnReservation(const Train *v, const std::function<bool(const Train *)> &is_allowed = {});
 void ApplyAvailableFreeTunnelBridgeTiles(TrainReservationLookAhead *lookahead, int free_tiles, TileIndex tile, TileIndex end);
 int AdvanceTrainReservationLookaheadEnd(const Train *v, int lookahead_end_position);
 int AdvanceTrainReservationLookaheadEnd(const TrainReservationLookAhead &ahead, int lookahead_end_position, bool in_depot);
 uint16_t GetSignalLookAheadFlags(uint8_t style);
 void SetTrainReservationLookaheadEnd(Train *v);
-int AddBookedUndergroundLookAhead(TrainReservationLookAhead &ahead, const Train *train, TileIndex tile, Trackdir td, uint length);
+struct UndergroundRouteStep;
+void AddBookedUndergroundLookAhead(TrainReservationLookAhead &ahead, const Train *train, TileIndex tile, Trackdir td, uint length,
+		const std::function<void(const UndergroundRouteStep &)> &visit);
 void FillTrainReservationLookAhead(Train *v);
 bool TrainReservationPassesThroughTile(const Train *v, TileIndex search_tile, Track search_track = INVALID_TRACK);
 void RestoreLegacyPortalExitRecords();
@@ -244,12 +248,13 @@ private:
 	void TraceRestrictExecuteResEndSlotIntl(const Train *v);
 };
 
+bool IsRailDepotImpassableForTrain(const Train *v, TileIndex tile);
 bool IsWaitingPositionFree(const Train *v, TileIndex tile, Trackdir trackdir, bool forbid_90deg = false, PBSWaitingPositionRestrictedSignalState *restricted_signal_state = nullptr, bool extend_from_own_track = false);
 bool IsWaitingPositionFreeTraceRestrictExecute(const TraceRestrictProgram *prog, const Train *v, TileIndex tile, Trackdir trackdir);
 
-bool IsCouplePartnerVehicleTile(const Train *v, TileIndex tile);
-bool HasForeignConsistOnTile(const Train *v, TileIndex tile, Track requested_track = INVALID_TRACK);
-bool IsCouplePartnerTile(const Train *v, TileIndex tile);
+bool IsCouplePartnerVehicleTile(const Train *v, TileIndex tile, Track track = INVALID_TRACK);
+bool HasForeignConsistOnTile(const Train *v, TileIndex tile, Track track = INVALID_TRACK);
+bool IsCouplePartnerTile(const Train *v, TileIndex tile, Track track = INVALID_TRACK);
 bool IsCoupleApproachPathClearTo(const Train *v, const Train *tgt);
 bool IsCoupleApproachPathClear(const Train *v);
 

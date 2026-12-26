@@ -20,6 +20,7 @@
 #include "../infrastructure_func.h"
 #include "../air_map.h"
 #include "../air.h"
+#include "../settings_type.h"
 #include "../underground_rail.h"
 #include "pathfinder_func.h"
 
@@ -140,8 +141,6 @@ struct CFollowTrackT {
 			if (IsTileType(old_tile, TileType::Object) && this->veh != nullptr && this->veh->Primary()->lookahead &&
 					this->veh->Primary()->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach) && _unfinished_portals.contains(old_tile) &&
 					old_td == DiagDirToDiagTrackdir(ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(old_tile))))) {
-				this->is_bridge = this->is_tunnel = false;
-				this->tiles_skipped = 0;
 				return this->FollowFromUndergroundExit(old_tile, TrackdirToExitdir(old_td));
 			}
 		}
@@ -197,12 +196,29 @@ struct CFollowTrackT {
 		this->old_tile = portal;
 		this->old_td = DiagDirToDiagTrackdir(outward);
 		this->exitdir = outward;
+		this->is_station = this->is_bridge = this->is_tunnel = false;
+		this->tiles_skipped = 0;
+		this->new_td_bits = TRACKDIR_BIT_NONE;
+		this->err = ErrorCode::None;
 		this->new_tile = AddTileIndexDiffCWrap(portal, TileIndexDiffCByDiagDir(outward));
-		if (!IsValidTile(this->new_tile)) return false;
-		this->is_station = IsRailTT() ? HasStationTileRail(this->new_tile) : IsStationRoadStopTile(this->new_tile);
-		if (!this->QueryNewTileTrackStatus()) return false;
+		if (!IsValidTile(this->new_tile) || !this->QueryNewTileTrackStatus()) {
+			this->err = ErrorCode::NoWay;
+			return false;
+		}
 		this->new_td_bits &= DiagdirReachesTrackdirs(outward);
-		return this->new_td_bits != TRACKDIR_BIT_NONE && this->CanEnterNewTile();
+		if (this->new_td_bits == TRACKDIR_BIT_NONE) {
+			this->err = ErrorCode::NoWay;
+			return false;
+		}
+		if (IsRailTT() && Rail90DegTurnDisallowed(GetBuriedPortalRailType(portal), GetTileRailTypeByEntryDir(this->new_tile, outward), _settings_game.pf.forbid_90_deg || !Allow90degTurns())) {
+			this->new_td_bits &= ~TrackdirCrossesTrackdirs(this->old_td);
+			if (this->new_td_bits == TRACKDIR_BIT_NONE) {
+				this->err = ErrorCode::SharpTurn;
+				return false;
+			}
+		}
+		this->is_station = IsRailTT() ? HasStationTileRail(this->new_tile) : IsStationRoadStopTile(this->new_tile);
+		return this->CanEnterNewTile();
 	}
 
 	/** Place the follower on a buried destination tile: the node stands on that tile itself. */
@@ -227,8 +243,6 @@ struct CFollowTrackT {
 		uint length = 0;
 		const TileIndex exit = GetReservedUndergroundExit(tile, td, owner, length);
 		if (exit == INVALID_TILE) return false;
-		this->is_bridge = this->is_tunnel = false;
-		this->tiles_skipped = 0;
 		if (!this->FollowFromUndergroundExit(exit, ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit))))) return false;
 		if (buried_length != nullptr) *buried_length = length;
 		return true;
@@ -240,9 +254,10 @@ struct CFollowTrackT {
 
 		if (this->is_station) {
 			/* Check skipped station tiles as well. */
-			TileIndexDiff diff = TileOffsByDiagDir(this->exitdir);
-			for (TileIndex tile = this->new_tile - diff * this->tiles_skipped; tile != this->new_tile; tile += diff) {
-				if (HasStationReservation(tile)) {
+			auto p = RailPlatformPosition{this->new_tile, FindFirstTrackdir(this->new_td_bits)}.Reverse();
+			for (int i = 0; i < this->tiles_skipped; ++i) {
+				p = p.Next();
+				if (HasReservedTracks(p.tile, TrackToTrackBits(p.GetTrack()))) {
 					this->new_td_bits = TRACKDIR_BIT_NONE;
 					this->err = ErrorCode::Reserved;
 					return false;
@@ -427,28 +442,13 @@ protected:
 				return false;
 			}
 		}
-		if (IsRailTT() && IsDepotTypeTile(this->new_tile, TT())) {
-			DiagDirection exitdir = GetRailDepotDirection(this->new_tile);
-			if (ReverseDiagDir(exitdir) != this->exitdir) {
-				this->err = ErrorCode::NoWay;
-				return false;
-			}
-			/* When trains are not allowed to temporarily stop in depots, make all depots impassable
-			 * in pathfinding unless the train is currently ordered to this specific depot.
-			 * Only apply this when we have a vehicle to inspect; FollowReservation() runs
-			 * this without a vehicle (veh == nullptr) and must not dereference it. */
-			if (_settings_game.vehicle.train_no_depot_temporary_stop && this->veh != nullptr) {
-				const Train *t = Train::From(this->veh);
-				const bool allow = t->finding_manual_depot ||
-						(t->current_order.IsType(OT_GOTO_DEPOT) &&
-						 (t->dest_tile == this->new_tile ||
-						  (t->current_order.GetDepotActionType() & ODATFB_NEAREST_DEPOT) != 0));
-				if (!allow) {
+			if (IsRailTT() && IsDepotTypeTile(this->new_tile, TT())) {
+				DiagDirection exitdir = GetRailDepotDirection(this->new_tile);
+				if (ReverseDiagDir(exitdir) != this->exitdir) {
 					this->err = ErrorCode::NoWay;
 					return false;
 				}
 			}
-		}
 
 		/* rail transport is possible only on allowed tiles */
 		if (IsRailTT() && !IsInfraTileUsageAllowed(::VehicleType::Train, this->veh_owner, this->new_tile)) {
@@ -515,16 +515,17 @@ protected:
 
 		/* special handling for rail stations - get to the end of platform */
 		if (IsRailTT() && this->is_station) {
-			/* entered railway station
-			 * get platform length */
-			uint length = BaseStation::GetByTile(this->new_tile)->GetPlatformLength(this->new_tile, TrackdirToExitdir(this->old_td));
-			/* how big step we must do to get to the last platform tile? */
-			this->tiles_skipped = length - 1;
-			/* move to the platform end */
-			TileIndexDiff diff = TileOffsByDiagDir(this->exitdir);
-			diff *= this->tiles_skipped;
-			this->new_tile = TileAdd(this->new_tile, diff);
-			return true;
+			RailPlatformPosition entry{this->new_tile, FindFirstTrackdir(this->new_td_bits)};
+			this->is_station = entry.IsPlatform();
+			if (this->is_station && IsRailStationTile(entry.tile)) {
+				auto end = entry;
+				for (auto next = entry.Next(); next.IsContinuationOf(entry); next = next.Next()) {
+					end = next;
+					++this->tiles_skipped;
+				}
+				this->new_tile = end.tile;
+				this->new_td_bits = TrackdirToTrackdirBits(end.td);
+			}
 		}
 
 		return true;

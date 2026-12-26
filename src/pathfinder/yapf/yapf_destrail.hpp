@@ -12,6 +12,7 @@
 
 #include "../../train.h"
 #include "../../depot_base.h"
+#include "../../buried_rail_depot.h"
 #include "../../depot_map.h"
 #include "../../pbs.h"
 #include "../../tracerestrict.h"
@@ -98,15 +99,30 @@ public:
 	/** @copydoc CYapfBaseT::PfDetectDestinationFunc */
 	inline bool PfDetectDestination(Node &n)
 	{
-		return this->PfDetectDestination(n.GetLastTile(), n.GetLastTrackdir());
+		/* The outlet is a temporary origin for a request beyond an
+		 * existing block. A signal on the next tile makes the origin a
+		 * safe place to wait, but accepting it reserves no new track. */
+		if (n.parent == nullptr) {
+			const auto &ahead = Yapf().GetVehicle()->lookahead;
+			if (ahead && ahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach) &&
+					ahead->reservation_end_tile == n.GetLastTile() && ahead->reservation_end_trackdir == n.GetLastTrackdir()) return false;
+		}
+		return n.underground_signal_end != 0 || this->PfDetectDestination(n.GetLastTile(), n.GetLastTrackdir());
 	}
 
 	/** @copydoc CYapfBaseT::PfDetectDestinationTileFunc */
-	inline bool PfDetectDestination(TileIndex tile, Trackdir td)
-	{
-		return IsSafeWaitingPosition(Yapf().GetVehicle(), tile, td, true, !TrackFollower::Allow90degTurns()) &&
-				IsWaitingPositionFree(Yapf().GetVehicle(), tile, td, !TrackFollower::Allow90degTurns());
-	}
+		inline bool PfDetectDestination(TileIndex tile, Trackdir td)
+		{
+			if (_settings_game.vehicle.train_no_depot_temporary_stop && IsRailDepotTile(tile)) {
+				const Train *v = Yapf().GetVehicle();
+				if (!(v->current_order.IsType(OT_GOTO_DEPOT) &&
+						((v->dest_tile == tile && GetOrderedBuriedRailDepot(v->current_order) == nullptr) || (v->current_order.GetDepotActionType() & ODATFB_NEAREST_DEPOT) != 0))) {
+					return false;
+				}
+			}
+			return IsSafeWaitingPosition(Yapf().GetVehicle(), tile, td, true, !TrackFollower::Allow90degTurns()) &&
+					IsWaitingPositionFree(Yapf().GetVehicle(), tile, td, !TrackFollower::Allow90degTurns());
+		}
 
 	/** @copydoc CYapfBaseT::PfCalcEstimateFunc */
 	inline bool PfCalcEstimate(Node &n)
@@ -132,6 +148,7 @@ protected:
 	TileIndex dest_tile;
 	TrackdirBits dest_trackdirs;
 	StationID dest_station_id;
+	DepotID dest_depot_id = DepotID::Invalid();
 	bool any_depot;
 	bool couple_dest = false; ///< goto-couple order with a plain-track partner: detect the partner anywhere in the segment
 	bool couple_station_dest = false; ///< goto-couple order with a station partner: only the partner's own platform counts as the destination
@@ -150,6 +167,7 @@ public:
 	{
 		this->dest_tile = IsValidTile(tile) ? tile : INVALID_TILE;
 		this->dest_station_id = StationID::Invalid();
+		this->dest_depot_id = DepotID::Invalid();
 		this->dest_trackdirs = this->dest_tile == INVALID_TILE ? TRACKDIR_BIT_NONE :
 				(td == INVALID_TRACKDIR ? GetTileTrackdirBits(tile, TransportType::Rail, 0) : TrackdirToTrackdirBits(td));
 		this->any_depot = false;
@@ -160,10 +178,46 @@ public:
 
 	bool ReachedBuriedFacility(const Node &n)
 	{
+		const Train *train = Yapf().GetVehicle();
+		const Order &order = train->current_order;
+		StationID expected_station = StationID::Invalid();
+		bool buried_couple = false;
+		if (order.IsType(OT_WAIT_COUPLE) && order.HasWaitCoupleStation()) {
+			expected_station = order.GetWaitCoupleStation();
+		} else if (order.IsType(OT_GOTO_COUPLE)) {
+			const Train *target = Train::GetIfValid(train->Primary()->couple_target);
+			if (target != nullptr && IsCoupleTargetBuried(train)) {
+				expected_station = GetTrainCouplingStation(target->Primary());
+				buried_couple = true;
+			}
+		}
+		/* A surface node after one tunnel can still be the approach to a
+		 * second portal that leads directly to the buried destination.
+		 * Check the current approach regardless of any tunnel already used. */
+		const bool base_station_order = order.IsBaseStationOrder();
+		if (base_station_order) {
+			if (this->dest_station_id == StationID::Invalid() || order.GetDestination().ToStationID() != this->dest_station_id) return false;
+			if (!UndergroundStationApproach(train, n.GetLastTile(), n.GetLastTrackdir()).empty()) return true;
+		}
 		if (n.underground_entrance == INVALID_TILE) {
-			const Train *train = Yapf().GetVehicle();
-			return train->current_order.IsBaseStationOrder() && train->current_order.GetDestination().ToStationID() == this->dest_station_id &&
-					!UndergroundStationApproach(train, n.GetLastTile(), n.GetLastTrackdir()).empty();
+			if (base_station_order) return false;
+			if (buried_couple || (order.IsType(OT_WAIT_COUPLE) && expected_station != StationID::Invalid())) {
+				if (expected_station == StationID::Invalid() || this->dest_station_id != expected_station) return false;
+			} else {
+				const auto *depot = GetOrderedBuriedRailDepot(order);
+				if (depot == nullptr || depot->index != this->dest_depot_id) return false;
+			}
+			return !UndergroundStationApproach(train, n.GetLastTile(), n.GetLastTrackdir()).empty();
+		}
+		if (this->dest_depot_id != DepotID::Invalid()) {
+			const auto *depot = Depot::GetIfValid(this->dest_depot_id);
+			return depot != nullptr && depot->IsBuried() &&
+					BuriedRailRouteVisitsDepot(n.underground_entrance, n.underground_exit, depot->index, Yapf().GetVehicle());
+		}
+		if (expected_station != StationID::Invalid()) {
+			const auto *st = BaseStation::GetIfValid(expected_station);
+			return st != nullptr && st->buried_level != INT16_MIN &&
+					UndergroundRouteVisits(n.underground_entrance, n.underground_exit, st->index.base(), Yapf().GetVehicle());
 		}
 		const auto *st = BaseStation::GetIfValid(this->dest_station_id);
 		return st != nullptr && st->buried_level != INT16_MIN && UndergroundRouteVisits(n.underground_entrance, n.underground_exit, st->index.base(), Yapf().GetVehicle());
@@ -207,8 +261,20 @@ public:
 				/* Only the claimed partner (or its continuous platform strip)
 				 * may satisfy a coupling destination. */
 				const Train *tgt = Train::GetIfValid(v->Primary()->couple_target);
-				this->SetDestinationTile(v, tgt != nullptr && IsValidTile(tgt->tile) ? v->dest_tile : INVALID_TILE, INVALID_TRACKDIR);
+				const bool buried = tgt != nullptr && IsTrainOnBuriedRail(tgt->Primary()->First());
+				this->SetDestinationTile(v, tgt != nullptr && (buried || IsValidTile(tgt->tile)) ? v->dest_tile : INVALID_TILE, INVALID_TRACKDIR);
 				if (!this->HasDestination()) break;
+				const StationID station = tgt != nullptr ? GetTrainCouplingStation(tgt->Primary()) : StationID::Invalid();
+				if (station != StationID::Invalid()) {
+					/* Buried consists have no reachable tile-map platform; keep the
+					 * origin-derived destination tile for the surface approach. */
+					this->SetDestinationStation(v, station, buried ? v->GetMovingFront()->tile : tgt->tile, StationType::Rail);
+					this->dest_station_id = station;
+					/* A bridge deck needs the dedicated ramp branch; every other
+					 * station platform uses the same-strip partner check. */
+					this->couple_station_dest = !IsTileType(tgt->tile, TileType::TunnelBridge);
+					break;
+				}
 				if (IsRailStationTile(tgt->tile)) {
 					this->dest_station_id = GetStationIndex(tgt->tile);
 					this->couple_station_dest = true;
@@ -218,7 +284,22 @@ public:
 				break;
 			}
 
+			case OT_WAIT_COUPLE:
+				if (v->current_order.HasWaitCoupleStation()) {
+					this->SetDestinationStation(v, v->current_order.GetWaitCoupleStation(), v->GetMovingFront()->tile, StationType::Rail);
+				} else {
+					this->SetDestinationTile(v, INVALID_TILE, INVALID_TRACKDIR);
+				}
+				break;
+
 			case OT_GOTO_DEPOT: {
+				/* The surface at the same XY is never the endpoint of a buried depot order.
+				 * Match the exact facility through an accessible portal, including dead ends. */
+				if (const auto *depot = GetOrderedBuriedRailDepot(v->current_order)) {
+					this->SetDestinationTile(v, depot->xy, INVALID_TRACKDIR);
+					this->dest_depot_id = depot->index;
+					break;
+				}
 				const bool any_depot = (v->current_order.GetDepotActionType() & ODATFB_NEAREST_DEPOT) != 0;
 				const TileIndex tile = v->dest_tile;
 				this->SetDestinationTile(v, IsValidTile(tile) && IsRailDepotTile(tile) &&
@@ -243,8 +324,8 @@ public:
 			 * destination must be detected on any tile of the segment. */
 			const Train *v = Yapf().GetVehicle();
 			bool found = false;
-			n.template IterateTiles<CYapfDestinationTileOrStationRailT<Types>>(v, Yapf(), [&](TileIndex tile, Trackdir) {
-				if (IsCouplePartnerVehicleTile(v, tile)) {
+			n.template IterateTiles<CYapfDestinationTileOrStationRailT<Types>>(v, Yapf(), [&](TileIndex tile, Trackdir td) {
+				if (IsCouplePartnerVehicleTile(v, tile, IsDiagonalRailStationTile(tile) ? TrackdirToTrack(td) : INVALID_TRACK)) {
 					found = true;
 					return false;
 				}
@@ -259,6 +340,7 @@ public:
 	inline bool PfDetectDestination(TileIndex tile, Trackdir td)
 	{
 		if (!this->HasDestination()) return false;
+		if (this->dest_depot_id != DepotID::Invalid()) return false;
 		if (this->dest_station_id != StationID::Invalid()) {
 			if (IsTileType(tile, TileType::TunnelBridge) && !this->couple_station_dest) {
 				const auto *wp = Waypoint::GetIfValid(this->dest_station_id);
@@ -276,11 +358,11 @@ public:
 				}
 			}
 			if (!HasStationTileRail(tile) || GetStationIndex(tile) != this->dest_station_id) return false;
-			if (GetRailStationTrack(tile) != TrackdirToTrack(td)) return false;
+			if (!RailPlatformPosition{tile, td}.IsPlatform()) return false;
 			/* For a goto-couple order only the partner's own continuous
 			 * platform strip is the destination; another platform of the same
 			 * station passes the checks above but is a separate strip. */
-			if (this->couple_station_dest) return IsCouplePartnerTile(Yapf().GetVehicle(), tile);
+			if (this->couple_station_dest) return IsCouplePartnerTile(Yapf().GetVehicle(), tile, TrackdirToTrack(td));
 			return true;
 		}
 
@@ -294,6 +376,10 @@ public:
 	/** @copydoc CYapfBaseT::PfCalcEstimateFunc */
 	inline bool PfCalcEstimate(Node &n)
 	{
+		if (this->dest_depot_id != DepotID::Invalid()) {
+			n.estimate = n.cost;
+			return true;
+		}
 		if (const auto *st = BaseStation::GetIfValid(this->dest_station_id); st != nullptr && st->buried_level != INT16_MIN) {
 			n.estimate = n.cost;
 			return true;
@@ -372,7 +458,7 @@ public:
 	/** @copydoc CYapfBaseT::PfDetectDestinationFunc */
 	inline bool PfDetectDestination(Node &n)
 	{
-		return this->PfDetectDestination(n.GetLastTile(), n.GetLastTrackdir(), n.GetCost());
+		return this->GetCoupleDestination(n, n.GetCost()) != nullptr;
 	}
 
 	/**
@@ -394,7 +480,7 @@ public:
 
 	Train *GetCoupleDestination(TileIndex tile, Trackdir td, uint32_t claim_cost)
 	{
-		if (IsRailStationTile(tile)) {
+		if (IsRailStationTile(tile) && RailPlatformPosition{tile, td}.IsPlatform()) {
 			/* Station tile: search the entire platform for a waiting train
 			 * directly, without requiring a reservation. Cross-company trains
 			 * that arrived via block signals do not leave reservations.
@@ -402,6 +488,11 @@ public:
 			 * A waiting train already claimed by another approaching consist is
 			 * not a destination unless the claim belongs to this consist. */
 			return ResolveCoupleTargetStation(Yapf().GetVehicle(), tile, td, true, claim_cost, &this->dest_order, this->couple_target_filter);
+		}
+
+		if (IsTileType(tile, TileType::TunnelBridge)) {
+			Train *target = ResolveCoupleTargetBridge(Yapf().GetVehicle(), tile, td, true, claim_cost, &this->dest_order, this->couple_target_filter);
+			if (target != nullptr) return target;
 		}
 
 		/* Non-station tiles: require reservation as usual. */
@@ -430,12 +521,26 @@ public:
 		return nullptr;
 	}
 
+	Train *GetCoupleDestination(const Node &n, uint32_t claim_cost)
+	{
+		if (n.underground_entrance != INVALID_TILE) {
+			Train *target = ResolveCoupleTargetBuried(Yapf().GetVehicle(), n.underground_entrance, true, claim_cost, &this->dest_order, this->couple_target_filter);
+			if (target != nullptr) return target;
+		}
+		const TileIndex entrance = GetUndergroundApproach(n.GetLastTile(), n.GetLastTrackdir());
+		if (entrance != INVALID_TILE) {
+			Train *target = ResolveCoupleTargetBuried(Yapf().GetVehicle(), entrance, true, claim_cost, &this->dest_order, this->couple_target_filter);
+			if (target != nullptr) return target;
+		}
+		return this->GetCoupleDestination(n.GetLastTile(), n.GetLastTrackdir(), claim_cost);
+	}
+
 	/** @copydoc CYapfBaseT::PfCalcEstimateFunc */
 	inline bool PfCalcEstimate(Node &n)
 	{
 		n.estimate = n.cost;
 		if (this->prefer_matching_speed && n.flags_u.flags_s.target_seen) {
-			Train *target = this->GetCoupleDestination(n.GetLastTile(), n.GetLastTrackdir(), n.GetCost());
+			Train *target = this->GetCoupleDestination(n, n.GetCost());
 			if (target != nullptr) {
 				const uint penalty = GetCoupleSpeedPreferencePenalty(Yapf().GetVehicle(), target, &this->dest_order) * YAPF_TILE_LENGTH;
 				this->speed_preference_applied |= penalty != 0;

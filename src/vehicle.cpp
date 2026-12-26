@@ -18,6 +18,7 @@
 #include "command_func.h"
 #include "company_func.h"
 #include "train.h"
+#include "train_prefetch.h"
 #include "aircraft.h"
 #include "air.h"
 #include "pbs_air.h"
@@ -38,6 +39,7 @@
 #include "ai/ai.hpp"
 #include "depot_func.h"
 #include "depot_base.h"
+#include "buried_rail_depot.h"
 #include "external_city.h"
 #include "network/network.h"
 #include "core/pool_func.hpp"
@@ -82,6 +84,7 @@
 #include "table/strings.h"
 
 #include <algorithm>
+#include <vector>
 
 #include "passenger_journey.h"
 #include "underground_rail.h"
@@ -408,6 +411,7 @@ bool Vehicle::IsServiceIntervalDue() const
  */
 bool Vehicle::NeedsAutomaticServicing() const
 {
+	if (this->type == VehicleType::Train && _settings_game.vehicle.train_no_depot_temporary_stop) return false;
 	if (this->HasDepotOrder()) return false;
 	if (this->current_order.IsType(OT_LOADING)) return false;
 	if (this->current_order.IsType(OT_LOADING_ADVANCE)) return false;
@@ -456,12 +460,20 @@ uint Vehicle::Crash(bool)
  */
 void Vehicle::UpdateIsDrawn()
 {
-	bool drawn = !(this->IsVirtualOrCarried()) && (!this->vehstatus.Test(VehState::Hidden) ||
-			(IsTransparencySet(TransparencyOption::Tunnels) &&
-				((this->type == VehicleType::Train && Train::From(this)->track == TRACK_BIT_WORMHOLE) ||
-				(this->type == VehicleType::Road && RoadVehicle::From(this)->state == RVSB_WORMHOLE))));
+	bool drawn = !this->vehstatus.Test(VehState::Hidden);
+	if (!drawn && IsTransparencySet(TransparencyOption::Tunnels)) {
+		if (this->type == VehicleType::Train) {
+			/* Underground parts retain their individual track and direction.
+			 * Use the normal shadow sprite, except inside a closed depot. */
+			const Train *part = Train::From(this);
+			drawn = part->track == TRACK_BIT_WORMHOLE ||
+					(!part->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot) && IsTrainOnBuriedRail(part));
+		} else if (this->type == VehicleType::Road) {
+			drawn = RoadVehicle::From(this)->state == RVSB_WORMHOLE;
+		}
+	}
 
-	AssignBit(this->vcache.cached_veh_flags, VCF_IS_DRAWN, drawn);
+	AssignBit(this->vcache.cached_veh_flags, VCF_IS_DRAWN, drawn && !this->IsVirtualOrCarried());
 }
 
 void UpdateAllVehiclesIsDrawn()
@@ -561,7 +573,7 @@ static VehicleTypeIndexArray<VehicleTypeTileHash> _vehicle_tile_hashes;
 
 /**
  * Returns the first vehicle on a specific location, this should be iterated using Vehicle::HashTileNext.
- * @note Use #GetFirstVehicleOnPos when you have the intention that all vehicles should be iterated over using Vehicle::HashTileNext. The iteration order is non-deterministic.
+ * @note Use #GetFirstVehicleOnPos when you have the intention that all vehicles should be iterated over using Vehicle::HashTileNext. The iteration order is deterministic: vehicles on a tile are ordered by ascending VehicleID.
  * @param tile The location on the map
  * @param type The vehicle type
  * @return First vehicle or nullptr.
@@ -671,12 +683,14 @@ CommandCost EnsureNoVehicleOnGround(TileIndex tile)
 	}
 
 	if (IsTileType(tile, TileType::Railway) || IsLevelCrossingTile(tile) || HasStationTileRail(tile) || IsRailTunnelBridgeTile(tile)) {
-		if (GetFirstVehicleOnTile(tile, VehicleType::Train) != nullptr) {
+		for (const Train *t : VehiclesOnTile<VehicleType::Train>(tile)) {
+			if (IsTrainInUndergroundLayer(t)) continue;
 			return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
 		}
 	}
 	if (IsTileType(tile, TileType::Road) || IsAnyRoadStopTile(tile) || (IsTileType(tile, TileType::TunnelBridge) && GetTunnelBridgeTransportType(tile) == TransportType::Road)) {
-		if (GetFirstVehicleOnTile(tile, VehicleType::Road) != nullptr) {
+		for (const RoadVehicle *rv : VehiclesOnTile<VehicleType::Road>(tile)) {
+			if (rv->buried_level != INT16_MIN) continue;
 			return CommandCost(STR_ERROR_ROAD_VEHICLE_IN_THE_WAY);
 		}
 	}
@@ -711,6 +725,7 @@ CommandCost EnsureFreeHangar(TileIndex tile)
 bool IsTrainCollidableRoadVehicleOnGround(TileIndex tile)
 {
 	for (const RoadVehicle *rv : VehiclesOnTile<VehicleType::Road>(tile)) {
+		if (rv->buried_level != INT16_MIN) continue;
 		if (!_roadtypes_non_train_colliding.Test(rv->roadtype)) return true;
 	}
 
@@ -763,6 +778,7 @@ struct FindTrainClosestToTunnelBridgeEndInfo {
 /** Callback for Has/FindVehicleOnPos to find a train in a signalled tunnel/bridge */
 static void FindClosestTrainToTunnelBridgeEndEnum(const Train *t, FindTrainClosestToTunnelBridgeEndInfo *info)
 {
+	if (IsTrainInUndergroundLayer(t)) return;
 	/* Only look for train heads and tails. */
 	if (t->Previous() != nullptr && t->Next() != nullptr) return;
 
@@ -810,6 +826,7 @@ struct GetAvailableFreeTilesInSignalledTunnelBridgeChecker {
 
 static void GetAvailableFreeTilesInSignalledTunnelBridgeEnum(const Train *v, GetAvailableFreeTilesInSignalledTunnelBridgeChecker *checker)
 {
+	if (IsTrainInUndergroundLayer(v)) return;
 	/* Don't look at wagons between front and back of train. */
 	if ((v->Previous() != nullptr && v->Next() != nullptr)) return;
 
@@ -884,6 +901,7 @@ CommandCost EnsureNoTrainOnTrackBits(const TileIndex tile, const TrackBits track
 	 * Such a message does not affect MP synchronisation.
 	 */
 	for (const Train *t : VehiclesOnTile<VehicleType::Train>(tile)) {
+		if (IsTrainInUndergroundLayer(t)) continue;
 		TrackBits rail_bits = track_bits;
 		if (rail_bits & TRACK_BIT_WORMHOLE) {
 			if (t->track & TRACK_BIT_WORMHOLE) return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
@@ -936,20 +954,33 @@ void UpdateVehicleTileHash(Vehicle *v, bool remove)
 		}
 	}
 
-	/* Insert vehicle at beginning of the new position in the hash table */
+	/* Insert vehicle into the new tile's list in ascending VehicleID order. */
 	if (new_hash_tile != INVALID_TILE) {
 		auto res = vhash.insert({ new_hash_tile, v->index });
 		if (res.second) {
-			/* Insert took place */
+			/* Insert took place; this is the only vehicle on the tile. */
 			v->hash_tile_next = nullptr;
 			v->hash_tile_prev = nullptr;
 		} else {
-			/* Key already existed */
+			/* Key already existed: find the first vehicle with a higher ID. */
 			Vehicle *next = Vehicle::Get(res.first->second);
-			next->hash_tile_prev = v;
-			v->hash_tile_next = next;
-			v->hash_tile_prev = nullptr;
-			res.first->second = v->index;
+			if (v->index < next->index) {
+				/* New head of the tile list. */
+				next->hash_tile_prev = v;
+				v->hash_tile_next = next;
+				v->hash_tile_prev = nullptr;
+				res.first->second = v->index;
+			} else {
+				Vehicle *prev = nullptr;
+				while (next != nullptr && next->index < v->index) {
+					prev = next;
+					next = next->hash_tile_next;
+				}
+				v->hash_tile_prev = prev;
+				v->hash_tile_next = next;
+				prev->hash_tile_next = v;
+				if (next != nullptr) next->hash_tile_prev = v;
+			}
 		}
 	}
 
@@ -968,11 +999,51 @@ bool ValidateVehicleTileHash(const Vehicle *v)
 	auto iter = _vehicle_tile_hashes[v->type].find(v->hash_tile_current);
 	if (iter == _vehicle_tile_hashes[v->type].end()) return false;
 
-	for (const Vehicle *u = Vehicle::GetIfValid(iter->second); u != nullptr; u = u->hash_tile_next) {
+	const Vehicle *prev = nullptr;
+	for (const Vehicle *u = Vehicle::GetIfValid(iter->second); u != nullptr; prev = u, u = u->hash_tile_next) {
+		if (u->hash_tile_prev != prev) return false;
+		if (prev != nullptr && u->index <= prev->index) return false;
+		if (u->hash_tile_current != v->hash_tile_current) return false;
 		if (u == v) return true;
 	}
+	if (prev != nullptr && prev->hash_tile_next != nullptr) return false;
 
 	return false;
+}
+
+/**
+ * Compute a deterministic digest of the tile-hash iteration order across all
+ * vehicle types. Tiles are sorted before hashing because unordered_map iteration
+ * is not deterministic; within a tile, vehicles are hashed in linked-list order.
+ * @return FNV-1a 64-bit digest of the tile hash order.
+ */
+uint64_t ComputeVehicleTileHashOrderDigest()
+{
+	uint64_t digest = 14695981039346656037ULL;
+	auto feed = [&digest](uint64_t value) {
+		for (uint i = 0; i < sizeof(value); ++i) {
+			digest ^= (value >> (i * 8)) & 0xFF;
+			digest *= 1099511628211ULL;
+		}
+	};
+
+	for (VehicleType type = VehicleType::Begin; type < VehicleType::CompanyEnd; ++type) {
+		const VehicleTypeTileHash &vhash = _vehicle_tile_hashes[type];
+		std::vector<TileIndex> tiles;
+		tiles.reserve(vhash.size());
+		for (const auto &pair : vhash) tiles.push_back(pair.first);
+		std::sort(tiles.begin(), tiles.end());
+
+		for (TileIndex tile : tiles) {
+			feed(static_cast<uint64_t>(type));
+			feed(tile.base());
+			auto iter = vhash.find(tile);
+			for (const Vehicle *v = Vehicle::GetIfValid(iter->second); v != nullptr; v = v->hash_tile_next) {
+				feed(v->index.base());
+			}
+		}
+	}
+	return digest;
 }
 
 static std::array<Vehicle *, 1 << (GEN_HASHX_BITS + GEN_HASHY_BITS)> _vehicle_viewport_hash{};
@@ -1224,7 +1295,7 @@ void Vehicle::PreDestructor()
 		}
 	}
 
-	if (this->type == VehicleType::Train && this->IsPrimaryVehicle()) {
+	if ((this->type == VehicleType::Train || this->type == VehicleType::Aircraft || this->type == VehicleType::Ship) && this->IsPrimaryVehicle()) {
 		for (CargoPacket *packet : CargoPacket::Iterate()) {
 			if (packet->ticket.train == this->index) packet->SetPassengerTicket({});
 		}
@@ -1270,8 +1341,8 @@ void Vehicle::PreDestructor()
 
 	if (this->type == VehicleType::Aircraft && this->IsPrimaryVehicle()) {
 		Aircraft *a = Aircraft::From(this);
-		ReleaseAircraftTaxiPath(a, false);
 		ReleaseAircraftRunway(a);
+		ReleaseAircraftTaxiPath(a, false);
 	}
 
 
@@ -1344,6 +1415,13 @@ Vehicle::~Vehicle()
 	}
 
 	if (this->index == VehicleID::Invalid()) return; // Temporary instances which were never added to the pool
+
+	/* RoRo: drop this vehicle's contribution to the carried-weight reverse index before the
+	 * pool id can be handed to another vehicle, otherwise that one would inherit its weight. */
+	{
+		extern void RVTransportUnlinkCarried(Vehicle *v);
+		RVTransportUnlinkCarried(this);
+	}
 
 	if (this->type != VehicleType::Effect) InvalidateVehicleTickCaches();
 
@@ -1535,6 +1613,9 @@ bool _tick_caches_valid = false;
 bool _tick_effect_veh_cache_valid = false;
 
 std::vector<Train *> _tick_train_front_cache;
+/** Previous walk in physical chain order, null-terminated per front. Hints only, never used to drive a train. */
+static std::vector<const Train *> _tick_train_prefetch;
+static std::vector<Train *> _couple_search_trains;
 std::vector<RoadVehicle *> _tick_road_veh_front_cache;
 std::vector<Aircraft *> _tick_aircraft_front_cache;
 std::vector<Ship *> _tick_ship_front_cache;
@@ -1546,6 +1627,8 @@ btree::btree_set<VehicleID> _tick_effect_veh_cache;
 void ClearVehicleTickCaches()
 {
 	_tick_train_front_cache.clear();
+	_tick_train_prefetch.clear();
+	_couple_search_trains.clear();
 	_tick_road_veh_front_cache.clear();
 	_tick_aircraft_front_cache.clear();
 	_tick_ship_front_cache.clear();
@@ -1555,6 +1638,25 @@ void ClearVehicleTickCaches()
 		_tick_effect_veh_cache.clear();
 		_remove_from_tick_effect_veh_cache.clear();
 	}
+}
+
+/**
+ * Keep the pool order of every marked train, including a wagon controller
+ * behind the physical front. Build this list only for games using coupling.
+ * Orders, claims, slots and cargo can all change between queries in one tick.
+ *
+ * A split or join can invalidate the tick caches while CallVehicleTicks is
+ * iterating them. Until their next rebuild, rescan without touching them.
+ */
+std::span<Train *const> GetCoupleSearchTrains()
+{
+	if (!_tick_caches_valid || _couple_search_trains.empty()) {
+		_couple_search_trains.clear();
+		for (Train *train : Train::Iterate()) {
+			if (train->IsPrimaryVehicle()) _couple_search_trains.push_back(train);
+		}
+	}
+	return _couple_search_trains;
 }
 
 void RemoveFromOtherVehicleTickCache(const Vehicle *v)
@@ -1611,11 +1713,6 @@ void RebuildVehicleTickCaches()
 	}
 	_tick_caches_valid = true;
 	_tick_effect_veh_cache_valid = true;
-
-	{
-		for (Train *t : _tick_train_front_cache) {
-		}
-	}
 }
 
 /**
@@ -1643,6 +1740,7 @@ void ValidateVehicleTickCaches(std::function<void(std::string_view)> log)
 	_tick_effect_veh_cache_valid = false;
 	if (!_tick_caches_valid) return;
 
+	auto saved_couple_search_trains = std::move(_couple_search_trains);
 	std::vector<Train *> saved_tick_train_front_cache = std::move(_tick_train_front_cache);
 	std::vector<RoadVehicle *> saved_tick_road_veh_front_cache = std::move(_tick_road_veh_front_cache);
 	std::vector<Aircraft *> saved_tick_aircraft_front_cache = std::move(_tick_aircraft_front_cache);
@@ -1670,6 +1768,9 @@ void ValidateVehicleTickCaches(std::function<void(std::string_view)> log)
 	auto check = [&]<typename T>(const T &saved, const T &orig, const char *label) {
 		if (saved != orig) report_error(label);
 	};
+	if (!saved_couple_search_trains.empty() && !std::ranges::equal(saved_couple_search_trains, GetCoupleSearchTrains())) {
+		report_error("Couple search trains");
+	}
 	check(saved_tick_train_front_cache, _tick_train_front_cache, "Train front");
 	check(saved_tick_road_veh_front_cache, _tick_road_veh_front_cache, "Road vehicle front");
 	check(saved_tick_aircraft_front_cache, _tick_aircraft_front_cache, "Aircraft front");
@@ -1713,6 +1814,14 @@ void VehicleTickMotion(Vehicle *v, Vehicle *front)
 
 void CallVehicleTicks()
 {
+	/* RoRo: the carried-weight reverse index is built by the savegame load path.
+	 * A new game never goes through it, so make sure it exists before the first
+	 * consist is recomputed. One branch per tick once it is built. */
+	{
+		extern void RVTransportRebuildWeightIndexIfNeeded();
+		RVTransportRebuildWeightIndexIfNeeded();
+	}
+
 	RVTransportSetVehicleTick(true);
 	_vehicles_to_autoreplace.clear();
 	_vehicles_to_templatereplace.clear();
@@ -1765,6 +1874,9 @@ void CallVehicleTicks()
 		PerformanceMeasurer framerate(PerformanceElement::GameLoopEconomy);
 		Station *si_st = nullptr;
 		SCOPE_INFO_FMT([&si_st], "CallVehicleTicks: LoadUnloadStation: {}", StationInfoDumper(si_st));
+		/* Platforms whose waiting list changed since the last tick sell first, so a
+		 * vehicle arriving now boards a fully priced platform. */
+		SellRequestedPassengerTickets();
 		const Station *sale = NextPassengerSale();
 		for (Station *st : Station::Iterate()) {
 			si_st = st;
@@ -1799,14 +1911,29 @@ void CallVehicleTicks()
 	if (!_tick_effect_veh_cache.empty()) RecordSyncEvent(NSRE_VEH_EFFECT);
 	{
 		PerformanceMeasurer framerate(PerformanceElement::GameLoopTrains);
+		/* Record the first walk after a cache rebuild instead of walking every chain twice.
+		 * A tick can split, join or delete vehicles. Stop using hints as soon as that
+		 * invalidates the front cache, and always update the live chain below. */
+		const bool record_parts = _tick_train_prefetch.empty();
+		auto hint = _tick_train_prefetch.cbegin();
 		for (Train *front : _tick_train_front_cache) {
 			v = front;
-			if (!front->Train::Tick()) continue;
-			for (Train *u = front; u != nullptr; u = u->Next()) {
-				u->tick_counter++;
-				VehicleTickCargoAging(u);
-				if (u->IsEngine() && !(front->vehstatus.Test(VehState::Stopped) && front->cur_speed == 0)) VehicleTickMotion(u, front);
+			if (!record_parts && _tick_caches_valid) {
+				while (const Train *part = *hint++) {
+					/* The next link, tick counter, engine bit and cargo ageing fields are adjacent. */
+					PrefetchTrainField(&part->tick_counter);
+				}
 			}
+
+			if (front->Train::Tick()) {
+				for (Train *u = front; u != nullptr; u = u->Next()) {
+					if (record_parts) _tick_train_prefetch.push_back(u);
+					u->tick_counter++;
+					VehicleTickCargoAging(u);
+					if (u->IsEngine() && !(front->vehstatus.Test(VehState::Stopped) && front->cur_speed == 0)) VehicleTickMotion(u, front);
+				}
+			}
+			if (record_parts) _tick_train_prefetch.push_back(nullptr);
 		}
 	}
 	RecordSyncEvent(NSRE_VEH_TRAIN);
@@ -2034,15 +2161,17 @@ void RemoveVirtualTrainsOfUser(ClientID user)
 /**
  * Add vehicle sprite for drawing to the screen.
  * @param v Vehicle to draw.
+ * @param draw_hidden Draw a normally hidden vehicle in its visible layer.
+ * @param clip Visible portion at the tunnel mouth, or nullptr for a complete sprite.
  */
-static void DoDrawVehicle(const Vehicle *v, bool inside_cut = false)
+static void DoDrawVehicle(const Vehicle *v, bool draw_hidden = false, const SubSprite *clip = nullptr)
 {
 	PaletteID pal = PAL_NONE;
 
 	if (v->vehstatus.Test(VehState::DefaultPalette)) pal = v->vehstatus.Test(VehState::Crashed) ? PALETTE_CRASH : GetVehiclePalette(v);
 
 	/* Check whether the vehicle shall be transparent due to the game state */
-	bool shadowed = !inside_cut && v->vehstatus.Any({VehState::Shadow, VehState::Hidden});
+	bool shadowed = !draw_hidden && v->vehstatus.Any({VehState::Shadow, VehState::Hidden});
 
 	if (v->type == VehicleType::Effect) {
 		/* Check whether the vehicle shall be transparent/invisible due to GUI settings.
@@ -2068,7 +2197,7 @@ static void DoDrawVehicle(const Vehicle *v, bool inside_cut = false)
 	for (uint i = 0; i < v->sprite_seq.count; ++i) {
 		PaletteID pal2 = v->sprite_seq.seq[i].pal;
 		if (!pal2 || v->vehstatus.Test(VehState::Crashed)) pal2 = pal;
-		AddSortableSpriteToDraw(v->sprite_seq.seq[i].sprite, pal2, v->x_pos, v->y_pos, v->z_pos, v->bounds, shadowed, nullptr, special_flags);
+		AddSortableSpriteToDraw(v->sprite_seq.seq[i].sprite, pal2, v->x_pos, v->y_pos, v->z_pos, v->bounds, shadowed, clip, special_flags);
 	}
 	EndSpriteCombine();
 }
@@ -2113,6 +2242,41 @@ static bool IsRoadVehicleVisibleInCut(const Vehicle *v)
 	return level != INT16_MIN && level == _rail_slice_level;
 }
 
+/** A PXP train changes simulation layer at the tile edge. On the surface,
+ * keep drawing the exposed part of the train up to the native tunnel mask.
+ * Use the physical position: the train's tile can still be the entry anchor. */
+static const SubSprite *GetTrainPortalClip(const Vehicle *v)
+{
+	if (_underground_rail_view || v->type != VehicleType::Train || !v->vehstatus.Test(VehState::Hidden)) return nullptr;
+	const Train *part = Train::From(v);
+	if (!IsTrainOnBuriedRail(part) || part->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) return nullptr;
+	const auto portal = GetBuriedRailPortal(TileVirtXY(part->x_pos, part->y_pos));
+	if (!portal || part->z_pos != portal->entry_level * int(TILE_HEIGHT) ||
+			part->track != TrackToTrackBits(TrackdirToTrack(portal->direction))) return nullptr;
+
+	const DiagDirection dir = TrackdirToExitdir(portal->direction);
+	const int pos = (DiagDirToAxis(dir) == Axis::X ? part->x_pos : part->y_pos) & TILE_UNIT_MASK;
+	const int frame = (dir == DiagDirection::NE || dir == DiagDirection::NW) ? TILE_SIZE - 1 - pos : pos;
+	extern const DiagDirectionIndexArray<uint8_t> _tunnel_visibility_frame;
+	if (frame >= _tunnel_visibility_frame[dir]) return nullptr;
+
+	/* The portal overlays the train, but tall sprites can poke through the far
+	 * side of the roof. Clip at the back of the opening in projected sprite
+	 * coordinates. The viewport retains these pointers until the draw pass. */
+	static constexpr int extent = TILE_SIZE;
+	static constexpr auto clips = [] {
+		std::array<std::array<SubSprite, 2>, 2 * extent + 1> result{};
+		for (int offset = -extent; offset <= extent; ++offset) {
+			const int centre = 2 * offset;
+			result[extent + offset][0] = {INT16_MIN, INT16_MIN, centre + extent / 2 - 1, INT16_MAX};
+			result[extent + offset][1] = {centre - extent / 2, INT16_MIN, INT16_MAX, INT16_MAX};
+		}
+		return result;
+	}();
+	const int offset = int(part->x_pos & TILE_UNIT_MASK) - int(part->y_pos & TILE_UNIT_MASK);
+	return &clips[extent + offset][dir == DiagDirection::SW || dir == DiagDirection::NW];
+}
+
 static bool IsTrainVisibleInCut(const Vehicle *v)
 {
 	if (!_underground_rail_view || v->type != VehicleType::Train || !IsTrainInsideRailTunnel(Train::From(v))) return false;
@@ -2123,6 +2287,15 @@ static bool IsTrainVisibleInCut(const Vehicle *v)
 	if (rail == nullptr || visible == TRACK_BIT_NONE) return false;
 	const int base = rail->level * int(TILE_HEIGHT);
 	return v->z_pos >= base && v->z_pos <= base + (rail->uphill == DiagDirection::Invalid ? 0 : int(TILE_HEIGHT));
+}
+
+/** Tunnel transparency is a surface overlay. In a cutaway, only the
+ * selected tunnel layer may draw (or pick) a hidden train, in full colour. */
+static bool IsVehicleAtViewDepth(const Vehicle *v)
+{
+	if (!_underground_rail_view) return true;
+	if (v->type == VehicleType::Train && v->vehstatus.Test(VehState::Hidden)) return false;
+	return v->z_pos <= _rail_slice_level * int(TILE_HEIGHT);
 }
 
 template <bool update_vehicles>
@@ -2149,12 +2322,13 @@ void ViewportAddVehiclesIntl(DrawPixelInfo *dpi)
 
 			while (v != nullptr) {
 
-				const bool inside_cut = IsTrainVisibleInCut(v);
+				const SubSprite *portal_clip = GetTrainPortalClip(v);
+				const bool tunnel_train = portal_clip != nullptr || IsTrainVisibleInCut(v);
 				const bool road_cut = IsRoadVehicleVisibleInCut(v);
 				/* Like a train on buried rail: a buried road vehicle is only shown at its own cut plane. */
 				const bool road_hidden = v->type == VehicleType::Road && RoadVehicle::From(v)->buried_level != INT16_MIN && !road_cut;
 				if (road_hidden) { v = v->hash_viewport_next; continue; }
-				if (inside_cut || road_cut || v->IsDrawn()) {
+				if (tunnel_train || road_cut || v->IsDrawn()) {
 					if (update_vehicles &&
 							HasBit(v->vcache.cached_veh_flags, VCF_IMAGE_REFRESH) &&
 							ul <= v->coord.right &&
@@ -2177,7 +2351,7 @@ void ViewportAddVehiclesIntl(DrawPixelInfo *dpi)
 							t <= v->coord.bottom &&
 							r >= v->coord.left &&
 							b >= v->coord.top) {
-						if (inside_cut || road_cut || !_underground_rail_view || v->z_pos <= _rail_slice_level * int(TILE_HEIGHT)) DoDrawVehicle(v, inside_cut || road_cut);
+						if (tunnel_train || road_cut || IsVehicleAtViewDepth(v)) DoDrawVehicle(v, tunnel_train || road_cut, portal_clip);
 					}
 				}
 				v = v->hash_viewport_next;
@@ -2226,7 +2400,11 @@ void ViewportMapDrawVehicles(DrawPixelInfo *dpi, Viewport *vp)
 					const Vehicle *v = _vehicle_viewport_hash[x + y]; // already masked & 0xFFF
 
 					while (v != nullptr) {
-						if (!v->vehstatus.Any({VehState::Hidden, VehState::Unclickable}) && (v->type != VehicleType::Effect)) {
+						/* Buried cars become hidden at the tile boundary, before reaching
+						 * the native tunnel mask. Match the sprite pass at either mouth
+						 * and in the selected cutaway, without changing simulation flags. */
+						if (v->type != VehicleType::Effect && !v->vehstatus.Test(VehState::Unclickable) &&
+								(!v->vehstatus.Test(VehState::Hidden) || GetTrainPortalClip(v) != nullptr || IsTrainVisibleInCut(v))) {
 							Point pt = { v->coord.left, v->coord.top };
 							if (pt.x >= l && pt.x < r && pt.y >= t && pt.y < b) {
 								const int pixel_x = UnScaleByZoomLower(pt.x - l, dpi->zoom);
@@ -2295,12 +2473,20 @@ Vehicle *CheckClickOnVehicle(const Viewport *vp, int x, int y)
 			Vehicle *v = _vehicle_viewport_hash[hx + hy]; // already masked & 0xFFF
 
 			while (v != nullptr) {
+				const SubSprite *portal_clip = GetTrainPortalClip(v);
 				if (!v->vehstatus.Test(VehState::Unclickable) &&
 					((IsRoadVehicleVisibleInCut(v) || v->type != VehicleType::Road || RoadVehicle::From(v)->buried_level == INT16_MIN) &&
-					(IsTrainVisibleInCut(v) || IsRoadVehicleVisibleInCut(v) || (v->IsDrawn() && (!_underground_rail_view || v->z_pos <= _rail_slice_level * int(TILE_HEIGHT))))) &&
+					(portal_clip != nullptr || IsTrainVisibleInCut(v) || IsRoadVehicleVisibleInCut(v) || (v->IsDrawn() && IsVehicleAtViewDepth(v)))) &&
 					x >= v->coord.left && x <= v->coord.right &&
 					y >= v->coord.top && y <= v->coord.bottom) {
 
+					if (portal_clip != nullptr) {
+						const int dx = x - RemapCoords(v->x_pos, v->y_pos, v->z_pos).x;
+						if (dx < portal_clip->left * int(ZOOM_BASE) || dx >= (portal_clip->right + 1) * int(ZOOM_BASE)) {
+							v = v->hash_viewport_next;
+							continue;
+						}
+					}
 					dist = std::max(
 						abs(((v->coord.left + v->coord.right) >> 1) - x),
 						abs(((v->coord.top + v->coord.bottom) >> 1) - y)
@@ -2967,7 +3153,7 @@ bool Vehicle::TickExternalTrip()
 					this->external_return_tick += StateTicksDelta{1};
 					return true;
 				}
-				if (this->type == VehicleType::Train) {
+				if (this->type == VehicleType::Train || this->type == VehicleType::Aircraft || this->type == VehicleType::Ship) {
 					const ExternalCity *city = ExternalCity::GetIfValid(this->external_trip_city);
 					if (city) ReleaseMissedPassengerTickets(*this, city->market_station);
 				}
@@ -3015,15 +3201,14 @@ void VehicleEnterDepot(Vehicle *v)
 {
 	/* Always work with the primary (consist info carrier) of the vehicle */
 	dbg_assert(v == v->Primary());
-	if (v->type == VehicleType::Train) {
-		const Train *t = Train::From(v);
-	}
+	const Depot *buried_road = v->type == VehicleType::Road ? GetShelteredBuriedRoadDepot(*RoadVehicle::From(v)) : nullptr;
+	const bool buried = (v->type == VehicleType::Train && Train::From(v)->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) || buried_road != nullptr;
 
 	switch (v->type) {
 		case VehicleType::Train: {
 			Train *t = Train::From(v);
-			/* Clear path reservation */
-			if (t->GetBuriedDepot() == nullptr) {
+			/* A buried arrival already released its own claim. The surface tile may be unrelated. */
+			if (!buried) {
 				SetDepotReservation(t->tile, false);
 				if (_settings_client.gui.show_track_reservation) MarkTileDirtyByTile(t->tile, VMDF_NOT_MAP_MODE);
 				UpdateSignalsOnSegment(t->tile, DiagDirection::Invalid, t->owner);
@@ -3058,17 +3243,20 @@ void VehicleEnterDepot(Vehicle *v)
 	}
 	DirtyVehicleListWindowForVehicle(v);
 
-	if (v->type != VehicleType::Train) {
+	if (v->type != VehicleType::Train && !buried) {
 		/* Trains update the vehicle list when the first unit enters the depot and calls VehicleEnterDepot() when the last unit enters.
 		 * We only increase the number of vehicles when the first one enters, so we will not need to search for more vehicles in the depot */
 		InvalidateWindowData(WindowClass::VehicleDepot, v->tile.base());
 	}
-	SetWindowDirty(WindowClass::VehicleDepot, v->tile.base());
-
-	v->vehstatus.Set(VehState::Hidden);
+	if (buried) {
+		InvalidateVehicleDepotWindow(v);
+	} else {
+		SetWindowDirty(WindowClass::VehicleDepot, v->tile.base());
+		v->vehstatus.Set(VehState::Hidden);
+	}
 	/* Retain native whole-consist entry/exit without servicing or replacing
 	 * a train which is still making its external journey. */
-	if (v->BeginExternalTrip()) return;
+	if (!buried && v->BeginExternalTrip()) return;
     if (v->type == VehicleType::Road && Depot::IsExternalConnection(v->tile) &&
             v->current_order.IsType(OT_GOTO_DEPOT) && v->dest_tile != v->tile) {
         v->cur_speed = 0;
@@ -3101,11 +3289,23 @@ void VehicleEnterDepot(Vehicle *v)
 	if (v->current_order.IsType(OT_GOTO_DEPOT)) {
 		const Order *real_order = v->GetOrder(v->cur_real_order_index);
 
+		bool wrong_depot;
+		if (v->type == VehicleType::Aircraft) {
+			wrong_depot = v->current_order.GetDestination() != GetStationIndex(v->tile);
+		} else if (v->type == VehicleType::Road) {
+			const RoadVehicle *rv = RoadVehicle::From(v);
+			const auto *entered_buried = rv->state == RVSB_IN_DEPOT && rv->buried_level != INT16_MIN ? GetShelteredBuriedRoadDepot(*rv) : nullptr;
+			const auto *ordered_buried = GetOrderedBuriedRoadDepot(v->current_order);
+			wrong_depot = v->dest_tile != v->tile || (entered_buried != nullptr ? ordered_buried != entered_buried : ordered_buried != nullptr);
+		} else {
+			wrong_depot = v->dest_tile != v->tile || (v->type == VehicleType::Train && buried != (GetOrderedBuriedRailDepot(v->current_order) != nullptr));
+		}
+
 		/* Test whether we are heading for this depot. If not, do nothing.
 		 * Note: The target depot for nearest-/manual-depot-orders is only updated on junctions, but we want to accept every depot. */
 		if (v->current_order.GetDepotOrderType().Test(OrderDepotTypeFlag::PartOfOrders) &&
 				real_order != nullptr && !(real_order->GetDepotActionType() & ODATFB_NEAREST_DEPOT) &&
-				(v->type == VehicleType::Aircraft ? v->current_order.GetDestination() != GetStationIndex(v->tile) : v->dest_tile != v->tile)) {
+				wrong_depot) {
 			/* We are heading for another depot, keep driving. Do not leave the train stopped here. */
 			if (v->type == VehicleType::Train) v->vehstatus.Reset(VehState::Stopped);
 			return;
@@ -3113,7 +3313,7 @@ void VehicleEnterDepot(Vehicle *v)
 
 		/* Test whether we are heading for this depot. If not, do nothing. */
 		if (v->current_order.GetDepotExtraFlags().Test(OrderDepotExtraFlag::Specific) &&
-				(v->type == VehicleType::Aircraft ? v->current_order.GetDestination() != GetStationIndex(v->tile) : v->dest_tile != v->tile)) {
+				wrong_depot) {
 			/* We are heading for another depot, keep driving. Do not leave the train stopped here. */
 			if (v->type == VehicleType::Train) v->vehstatus.Reset(VehState::Stopped);
 			return;
@@ -3205,10 +3405,15 @@ void Vehicle::UpdateViewport(bool dirty)
 	/* Skip updating sprites on dedicated servers without screen */
 	if (IsHeadless()) return;
 
-	Rect new_coord = ConvertRect<Rect16, Rect>(this->sprite_seq_bounds);
-
 	/* z-bounds are not used. */
 	Point pt = RemapCoords(this->x_pos + this->bounds.origin.x + this->bounds.offset.x, this->y_pos + this->bounds.origin.y + this->bounds.offset.y, this->z_pos);
+	this->UpdateViewportAt(pt, dirty);
+}
+
+/** Reuse the projected sprite origin when the visibility check already computed it. */
+void Vehicle::UpdateViewportAt(Point pt, bool dirty)
+{
+	Rect new_coord = ConvertRect<Rect16, Rect>(this->sprite_seq_bounds);
 	new_coord.left   += pt.x;
 	new_coord.top    += pt.y;
 	new_coord.right  += pt.x + 2 * ZOOM_BASE;
@@ -4000,19 +4205,8 @@ void Vehicle::BeginLoading(bool timetable_arrival_booked)
 		VehicleIncreaseStats(this);
 
 		PrepareUnload(this);
-		/* A new passenger departure can serve groups on standby immediately,
-		 * without running the route search again for every individual coach.
-		 * Air and water services open their stop the same way; buses keep their
-		 * own arrival-offer path. */
-		if ((this->type == VehicleType::Train || this->type == VehicleType::Aircraft || this->type == VehicleType::Ship) &&
-				_settings_game.linkgraph.passenger_ticketing) {
-			const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
-			for (const Vehicle *unit = this->First(); unit != nullptr; unit = unit->Next()) {
-				if (unit->cargo_type != pax || unit->cargo_cap == 0) continue;
-				SellWaitingPassengerTickets(*Station::Get(this->last_station_visited), false);
-				break;
-			}
-		}
+		/* Tickets for this platform are sold when its waiting list changes, not
+		 * when a vehicle arrives. Buses still price their own arrival while loading. */
 	}
 
 	DirtyVehicleListWindowForVehicle(this);
@@ -4098,7 +4292,9 @@ void Vehicle::RemoveFromLoadingQueues()
  */
 void Vehicle::LeaveStation()
 {
-	if (this->type == VehicleType::Train) ReleaseMissedPassengerTickets(*this, this->last_station_visited);
+	if (this->type == VehicleType::Train || this->type == VehicleType::Aircraft || this->type == VehicleType::Ship) {
+		ReleaseMissedPassengerTickets(*this, this->last_station_visited);
+	}
 	if (this->type == VehicleType::Road && RoadVehicle::From(this)->IsBus() &&
 			_settings_game.linkgraph.passenger_ticketing && this->cur_real_order_index < this->GetNumOrders()) {
 		Order *call = this->GetOrder(this->cur_real_order_index);
@@ -4556,10 +4752,11 @@ bool Vehicle::IsWaitingForUnbunching() const
  * Send this vehicle to the depot using the given command(s).
  * @param flags   the command flags (like execute and such).
  * @param command the command to execute.
- * @param specific_depot specific depot to use, if DepotCommandFlags::Specific is set.
+ * @param specific_depot Tile of a specific depot.
+ * @param workshop Validated underground destination, distinct from a depot at the same surface tile.
  * @return the cost of the depot action.
  */
-CommandCost Vehicle::SendToDepot(DoCommandFlags flags, DepotCommandFlags command, TileIndex specific_depot)
+CommandCost Vehicle::SendToDepot(DoCommandFlags flags, DepotCommandFlags command, TileIndex specific_depot, DepotID workshop)
 {
 	if (this->IsInExternalTrip()) return CommandCost(STR_EXTERNAL_TRIP_LOCKED);
 	CommandCost ret = CheckOwnership(this->owner);
@@ -4603,14 +4800,11 @@ CommandCost Vehicle::SendToDepot(DoCommandFlags flags, DepotCommandFlags command
 	/* No matter why we're headed to the depot, unbunching data is no longer valid. */
 	if (flags.Test(DoCommandFlag::Execute)) this->ResetDepotUnbunching();
 
-	const StationID buried_visit = this->current_order.IsBuriedDepotVisit() ? this->current_order.GetDestination().ToStationID() : StationID::Invalid();
 	Order depot_order = this->current_order;
-	if (buried_visit != StationID::Invalid()) depot_order.RestoreDepotVisit();
 	auto cancel_order = [&]() {
 		if (flags.Test(DoCommandFlag::Execute)) {
 			/* If the orders to 'goto depot' are in the orders list (forced servicing),
 			 * then skip to the next order; effectively cancelling this forced service */
-			if (buried_visit != StationID::Invalid()) this->current_order.RestoreDepotVisit();
 			if (this->current_order.GetDepotOrderType().Test(OrderDepotTypeFlag::PartOfOrders)) this->IncrementRealOrderIndex();
 
 			if (this->IsGroundVehicle()) {
@@ -4649,10 +4843,8 @@ CommandCost Vehicle::SendToDepot(DoCommandFlags flags, DepotCommandFlags command
 			 * Now we change the setting to apply the new one and let the vehicle head for the same depot.
 			 * Note: the if is (true for requesting service == true for ordered to stop in depot)          */
 			if (flags.Test(DoCommandFlag::Execute)) {
-				if (buried_visit != StationID::Invalid()) this->current_order.RestoreDepotVisit();
 				if (!this->current_order.GetDepotOrderType().Test(OrderDepotTypeFlag::Breakdown)) this->current_order.SetDepotOrderType({});
 				this->current_order.SetDepotActionType(command.Test(DepotCommandFlag::Sell) ? ODATFB_HALT | ODATFB_SELL : (command.Test(DepotCommandFlag::Service) ? ODATF_SERVICE_ONLY : ODATFB_HALT));
-				if (buried_visit != StationID::Invalid()) this->current_order.RouteToBuriedDepot(buried_visit);
 				this->StopSeparation();
 				InvalidateWindowData(WindowClass::VehicleView, this->index);
 			}
@@ -4666,27 +4858,22 @@ CommandCost Vehicle::SendToDepot(DoCommandFlags flags, DepotCommandFlags command
 
 	ClosestDepot closest_depot;
 	static const VehicleTypeIndexArray<const StringID> no_depot = {STR_ERROR_UNABLE_TO_FIND_ROUTE_TO, STR_ERROR_UNABLE_TO_FIND_LOCAL_DEPOT, STR_ERROR_UNABLE_TO_FIND_LOCAL_DEPOT, STR_ERROR_UNABLE_TO_FIND_LOCAL_HANGAR};
-	if (command.Test(DepotCommandFlag::Specific)) {
-		if (!(IsDepotTile(specific_depot) && GetDepotVehicleType(specific_depot) == this->type &&
+	if (workshop != DepotID::Invalid()) {
+		closest_depot = ClosestDepot(specific_depot, DestinationID(workshop), false);
+	} else if (command.Test(DepotCommandFlag::Specific)) {
+		if (!(IsValidTile(specific_depot) && IsDepotTile(specific_depot) && GetDepotVehicleType(specific_depot) == this->type &&
 				IsInfraTileUsageAllowed(this->type, this->owner, specific_depot))) {
 			return CommandCost(no_depot[this->type]);
 		}
 		if ((this->type == VehicleType::Road && (GetPresentRoadTypes(tile) & RoadVehicle::From(this)->compatible_roadtypes).None()) ||
-				(this->type == VehicleType::Train && !Train::From(this)->compatible_railtypes.Test(GetRailType(tile)))) {
+				(this->type == VehicleType::Train && !Train::From(this)->compatible_railtypes.Test(GetRailType(specific_depot)))) {
 			return CommandCost(no_depot[this->type]);
 		}
 		closest_depot.location = specific_depot;
 		closest_depot.destination = (this->type == VehicleType::Aircraft) ? DestinationID(GetStationIndex(specific_depot)) : DestinationID(GetDepotIndex(specific_depot));
 		closest_depot.reverse = false;
 	} else {
-		/* The player manually ordered the train to a depot; the depot-impassability
-		 * rule (train_no_depot_temporary_stop) would reject every depot tile while
-		 * finding the nearest one, because the order is not set until after this
-		 * search. Flag the search so that rule lets depot tiles through. */
-		Train *train = (this->type == VehicleType::Train) ? Train::From(this) : nullptr;
-		if (train != nullptr) train->finding_manual_depot = true;
 		closest_depot = this->FindClosestDepot();
-		if (train != nullptr) train->finding_manual_depot = false;
 		if (!closest_depot.found) return CommandCost(no_depot[this->type]);
 	}
 
@@ -4712,7 +4899,6 @@ CommandCost Vehicle::SendToDepot(DoCommandFlags flags, DepotCommandFlags command
 		} else if (!command.Test(DepotCommandFlag::Service)) {
 			this->current_order.SetDepotActionType(ODATFB_HALT);
 		}
-		if (closest_depot.buried) this->current_order.RouteToBuriedDepot(closest_depot.destination.ToStationID());
 		if (command.Test(DepotCommandFlag::Specific)) {
 			this->current_order.SetDepotExtraFlags({OrderDepotExtraFlag::Specific});
 		}

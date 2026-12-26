@@ -28,7 +28,10 @@
 #include "cheat_type.h"
 #include "object.h"
 #include "underground_rail.h"
+#include "underground_reservation.h"
 #include "underground_road.h"
+#include "roadveh.h"
+#include "signal_func.h"
 #include "tracerestrict.h"
 #include "object_cmd.h"
 #include "cargopacket.h"
@@ -722,7 +725,14 @@ static void ReallyClearObjectTile(Object *o)
 		if (road != _buried_roads.end()) road->second.portal_mouth = false;
 		NotifyBuriedRoadLayoutChange();
 	}
+	const auto rail_portal = GetBuriedRailPortal(mouth);
 	if (_unfinished_portals.erase(mouth) != 0) {
+		if (rail_portal && Company::IsValidID(GetTileOwner(mouth))) {
+			const Owner owner = GetTileOwner(mouth);
+			UpdateSignalsInBufferIfOwnerNotAddable(owner);
+			AddSideToSignalBuffer(mouth, ReverseDiagDir(TrackdirToExitdir(rail_portal->direction)), owner);
+		}
+		NotifyBuriedTrackLayoutChange();
 		const auto rail = _buried_tracks.find({GetTileZ(mouth), mouth});
 		if (rail != _buried_tracks.end()) {
 			for (Track track : SetTrackBitIterator(static_cast<TrackBits>(rail->second.bits))) RemoveBuriedSignalProgram(rail->second, track);
@@ -789,9 +799,28 @@ static CommandCost ClearTile_Object(TileIndex tile, DoCommandFlags flags)
 	const ObjectSpec *spec = ObjectSpec::Get(type);
 
 	CommandCost cost(ExpensesType::Construction, spec->GetClearCost() * ta.w * ta.h / 5);
-	if (_unfinished_portals.contains(tile)) cost = CommandCost(ExpensesType::Construction, _price[Price::ClearRail]);
-	else if (_unfinished_road_portals.contains(tile)) cost = CommandCost(ExpensesType::Construction, _price[Price::ClearRoad]);
-	else if (spec->flags.Test(ObjectFlag::ClearIncome)) cost.MultiplyCost(-1); // They get an income!
+	if (_unfinished_portals.contains(tile)) {
+		cost = CommandCost(ExpensesType::Construction, _price[Price::ClearRail]);
+		const int16_t mouth_level = static_cast<int16_t>(GetTileZ(tile));
+		for (const auto &[id, claim] : _underground_reservations.Claims()) {
+			for (size_t i = claim.first; i < claim.route.size(); ++i) {
+				const auto &step = claim.route[i];
+				if (step.tile == tile && (step.entry_level == mouth_level || step.exit_level == mouth_level)) {
+					return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
+				}
+			}
+		}
+		if (auto ret = EnsureNoVehicleOnGround(tile); ret.Failed()) return ret;
+	} else if (_unfinished_road_portals.contains(tile)) {
+		cost = CommandCost(ExpensesType::Construction, _price[Price::ClearRoad]);
+		const int16_t mouth_level = static_cast<int16_t>(GetTileZ(tile));
+		for (const RoadVehicle *rv : VehiclesOnTile<VehicleType::Road>(tile)) {
+			if (rv->buried_level == INT16_MIN || rv->buried_level == mouth_level) {
+				return CommandCost(STR_ERROR_ROAD_VEHICLE_IN_THE_WAY);
+			}
+		}
+		if (auto ret = EnsureNoVehicleOnGround(tile); ret.Failed()) return ret;
+	} else if (spec->flags.Test(ObjectFlag::ClearIncome)) cost.MultiplyCost(-1); // They get an income!
 
 	/* Towns can't remove any objects. */
 	if (_current_company == OWNER_TOWN) return CMD_ERROR;

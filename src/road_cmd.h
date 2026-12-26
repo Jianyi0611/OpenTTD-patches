@@ -12,10 +12,14 @@
 
 #include "direction_type.h"
 #include "road_type.h"
+#include "company_type.h"
 #include "command_type.h"
 #include "town_type.h"
 
+struct TileInfo;
 void DrawRoadDepotSprite(int x, int y, DiagDirection dir, RoadType rt);
+/** Draw the depot building and canopy for a buried road depot tile. */
+void DrawRoadDepotCanopy(const TileInfo *ti, RoadType rt, DiagDirection dir, Owner owner);
 bool UpdateNearestTownForRoadTiles(bool invalidate);
 DiagDirection GetExternalRoadConnectionDirection(TileIndex tile, RoadType roadtype);
 
@@ -31,5 +35,6 @@ DEF_CMD_TUPLE(Commands::BuildRoad,       CmdBuildRoad,      CMD_DEITY | CMD_NO_W
 DEF_CMD_TUPLE(Commands::BuildRoadDepot,  CmdBuildRoadDepot,             CMD_NO_WATER | CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<RoadType, DiagDirection>)
 DEF_CMD_TUPLE(Commands::BuildExternalRoadConnection, CmdBuildExternalRoadConnection, CMD_NO_WATER | CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<RoadType, DiagDirection>)
 DEF_CMD_TUPLE(Commands::ConvertRoad,     CmdConvertRoad,                                     {}, CommandType::LandscapeConstruction, CmdDataT<TileIndex, RoadType, bool>)
+DEF_CMD_TUPLE(Commands::ConvertRoadAtLevel, CmdConvertRoadAtLevel,                          {}, CommandType::LandscapeConstruction, CmdDataT<TileIndex, RoadType, bool, int16_t>)
 
 #endif /* ROAD_CMD_H */

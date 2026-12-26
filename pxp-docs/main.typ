@@ -58,6 +58,42 @@
           )
         ),
         chapter(
+          "en/underground",
+          content: include "content-en/underground/index.typ",
+          children: (
+            chapter(
+              "en/underground/view",
+              content: include "content-en/underground/view.typ",
+            ),
+            chapter(
+              "en/underground/build",
+              content: include "content-en/underground/build.typ",
+            ),
+          )
+        ),
+        chapter(
+          "en/pass-flow-ticket",
+          content: include "content-en/pass-flow-ticket/index.typ",
+          children: (
+            chapter(
+              "en/pass-flow-ticket/principle",
+              content: include "content-en/pass-flow-ticket/ticket-principle.typ",
+            ),
+            chapter(
+              "en/pass-flow-ticket/settings",
+              content: include "content-en/pass-flow-ticket/ticket-settings.typ",
+            ),
+            chapter(
+              "en/pass-flow-ticket/query",
+              content: include "content-en/pass-flow-ticket/ticket-query.typ",
+            ),
+            chapter(
+              "en/pass-flow-ticket/fares",
+              content: include "content-en/pass-flow-ticket/ticket-fares.typ",
+            ),
+          )
+        ),
+        chapter(
           "en/orderlist",
           content: include "content-en/orderlist/index.typ",
           children: (
@@ -115,6 +151,10 @@
           "en/other-options",
           content: include "content-en/options/index.typ",
           children: (
+            chapter(
+              "en/other-options/bridge-diagonal-station",
+              content: include "content-en/options/bridge-diagonal-station.typ",
+            ),
             chapter(
               "en/other-options/enable-depot",
               content: include "content-en/options/enable-depot.typ",
@@ -187,6 +227,42 @@
           )
         ),
         chapter(
+          "zh/underground",
+          content: include "content-zh/underground/index.typ",
+          children: (
+            chapter(
+              "zh/underground/view",
+              content: include "content-zh/underground/view.typ",
+            ),
+            chapter(
+              "zh/underground/build",
+              content: include "content-zh/underground/build.typ",
+            ),
+          )
+        ),
+        chapter(
+          "zh/pass-flow-ticket",
+          content: include "content-zh/pass-flow-ticket/index.typ",
+          children: (
+            chapter(
+              "zh/pass-flow-ticket/principle",
+              content: include "content-zh/pass-flow-ticket/ticket-principle.typ",
+            ),
+            chapter(
+              "zh/pass-flow-ticket/settings",
+              content: include "content-zh/pass-flow-ticket/ticket-settings.typ",
+            ),
+            chapter(
+              "zh/pass-flow-ticket/query",
+              content: include "content-zh/pass-flow-ticket/ticket-query.typ",
+            ),
+            chapter(
+              "zh/pass-flow-ticket/fares",
+              content: include "content-zh/pass-flow-ticket/ticket-fares.typ",
+            ),
+          )
+        ),
+        chapter(
           "zh/orderlist",
           content: include "content-zh/orderlist/index.typ",
           children: (
@@ -244,6 +320,10 @@
           "zh/other-options",
           content: include "content-zh/options/index.typ",
           children: (
+            chapter(
+              "zh/other-options/bridge-diagonal-station",
+              content: include "content-zh/options/bridge-diagonal-station.typ",
+            ),
             chapter(
               "zh/other-options/enable-depot",
               content: include "content-zh/options/enable-depot.typ",

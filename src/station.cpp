@@ -17,6 +17,7 @@
 #include "roadveh.h"
 #include "train.h"
 #include "station_func.h"
+#include "passenger_journey.h"
 #include "viewport_func.h"
 #include "viewport_kdtree.h"
 #include "date_func.h"
@@ -29,6 +30,8 @@
 #include "vehiclelist.h"
 #include "core/pool_func.hpp"
 #include "station_base.h"
+#include "rail_platform_geometry.h"
+#include "landscape.h"
 #include "station_kdtree.h"
 #include "roadstop_base.h"
 #include "industry.h"
@@ -37,6 +40,7 @@
 #include "linkgraph/linkgraph.h"
 #include "linkgraph/linkgraphschedule.h"
 #include "tracerestrict.h"
+#include "newgrf.h"
 #include "newgrf_debug.h"
 #include "3rdparty/cpp-btree/btree_set.h"
 #include "3rdparty/robin_hood/robin_hood.h"
@@ -116,7 +120,7 @@ BridgeRoadStopEntry GetBridgeRoadStop(TileIndex tile)
 BridgeRoadStopEntry GetBridgeRoadStopFromRamp(TileIndex ramp, const Station *st)
 {
 	static const BridgeRoadStopEntry none{nullptr, nullptr, RoadStopType::Bus};
-	if (st == nullptr || !IsTileType(ramp, TileType::TunnelBridge) ||
+	if (st == nullptr || !IsBridgeTile(ramp) ||
 			GetTunnelBridgeTransportType(ramp) != TransportType::Road) return none;
 	const TileIndex other = GetOtherBridgeEnd(ramp);
 	const DiagDirection dir = GetTunnelBridgeDirection(ramp);
@@ -188,6 +192,18 @@ Station *GetBridgePlatformByRamp(TileIndex ramp)
 	if (it == _bridge_platform_ramps.end()) return nullptr;
 	const auto &platforms = it->second;
 	return ramp < platforms.begin()->first ? platforms.begin()->second : platforms.rbegin()->second;
+}
+
+/** All distinct rail stations with a deck platform behind this ramp, in deck-tile order. */
+std::vector<Station *> GetBridgePlatformsByRamp(TileIndex ramp)
+{
+	std::vector<Station *> stations;
+	auto it = _bridge_platform_ramps.find(ramp);
+	if (it == _bridge_platform_ramps.end()) return stations;
+	for (const auto &[tile, station] : it->second) {
+		if (std::find(stations.begin(), stations.end(), station) == stations.end()) stations.push_back(station);
+	}
+	return stations;
 }
 
 static std::map<TileIndex, TileArea> _bridge_platform_areas;
@@ -273,10 +289,6 @@ void Waypoint::IndexBridgeWaypoint(bool add)
 TileArea GetLayeredRailPlatformArea(const Train *part, const BaseStation *station, bool approaching)
 {
 	const TileIndex tile = TileVirtXY(part->x_pos, part->y_pos);
-	if (station->buried_level != INT16_MIN && part->vehstatus.Test(VehState::Hidden) &&
-			part->z_pos % int(TILE_HEIGHT) == 0) {
-		return GetBuriedPlatformExtent(part->z_pos / int(TILE_HEIGHT), tile, station->index.base());
-	}
 	if (Waypoint::IsExpected(station) && part->track == TRACK_BIT_WORMHOLE && IsRailBridgeHeadTile(part->tile)) {
 		const auto *wp = Waypoint::From(station);
 		const TileIndex north = std::min(part->tile, GetOtherBridgeEnd(part->tile));
@@ -381,6 +393,7 @@ Station::~Station()
 		}
 	}
 	this->bridge_road_stop_tiles.clear();
+	PassengerServices::ClearTickTimetable();
 
 	/* End the station stops of the vehicles still listed here. The list is
 	 * detached first: LeaveStation() removes the vehicle from the station named
@@ -594,6 +607,179 @@ void Station::MarkTilesDirty(bool cargo_change) const
 			MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
 		}
 	}
+}
+
+int GetCornerRailHeight(Slope slope, int base, TrackBits tracks, Track track)
+{
+	static constexpr Corner corners[] = {Corner::N, Corner::S, Corner::W, Corner::E};
+	assert(track >= TRACK_UPPER && track <= TRACK_RIGHT);
+	base += ApplyFoundationToSlope(GetRailFoundation(slope, tracks), slope);
+	return base + GetSlopeZInCorner(RemoveHalftileSlope(slope), corners[track - TRACK_UPPER]);
+}
+
+int GetRailPlatformHeight(TileIndex tile, Track track)
+{
+	if (!IsDiagonalRailStationTile(tile)) return GetTileMaxZ(tile);
+	const auto [slope, base] = GetTileSlopeZ(tile);
+	return GetCornerRailHeight(slope, base, GetRailStationTrackBits(tile), track);
+}
+
+bool CanChangeDiagonalStationTracks(Slope slope, TrackBits current, TrackBits future)
+{
+	if (GetRailFoundation(slope, future) == Foundation::Invalid) return false;
+	for (Track track : SetTrackBitIterator(current & future)) {
+		if (GetCornerRailHeight(slope, 0, current, track) != GetCornerRailHeight(slope, 0, future, track)) return false;
+	}
+	return true;
+}
+
+/** Advance to the unique connecting platform track across the exit edge. */
+bool AdvanceRailPlatform(RailPlatformPosition &p)
+{
+	const DiagDirection exit = TrackdirToExitdir(p.td);
+	const TileIndex next = p.Next().tile;
+	if (next == INVALID_TILE || !IsRailStationTile(next) || GetStationIndex(next) != GetStationIndex(p.tile)) return false;
+
+	/* Station tracks are either a single rail or a parallel pair. Only one
+	 * of them can meet this edge, including where a platform bends. */
+	const TrackdirBits reachable = TrackBitsToTrackdirBits(GetRailStationPlatformBits(next)) & DiagdirReachesTrackdirs(exit);
+	if (reachable == TRACKDIR_BIT_NONE) return false;
+	const Trackdir td = FindFirstTrackdir(reachable);
+	const RailType rt = GetRailTypeByTrack(p.tile, p.GetTrack());
+	const RailType next_rt = GetRailTypeByTrack(next, TrackdirToTrack(td));
+	if (!IsCompatibleRail(next_rt, rt)) return false;
+	if ((IsDiagonalRailStationTile(p.tile) || IsDiagonalRailStationTile(next) || td != NextTrackdir(p.td)) &&
+			GetRailPlatformHeight(next, TrackdirToTrack(td)) != GetRailPlatformHeight(p.tile, p.GetTrack())) return false;
+	if ((reachable & TrackdirCrossesTrackdirs(p.td)) != TRACKDIR_BIT_NONE && Rail90DegTurnDisallowed(rt, next_rt, _settings_game.pf.forbid_90_deg)) return false;
+
+	p = {next, td};
+	return true;
+}
+
+int GetRailPlatformLengthAhead(RailPlatformPosition origin)
+{
+	if (!origin.IsPlatform()) return 0;
+	if (IsRailWaypointTile(origin.tile)) return origin.PieceLength();
+
+	RailPlatformPosition p = origin;
+	int length = 0;
+	for (;;) {
+		length += p.PieceLength();
+		if (!AdvanceRailPlatform(p)) break;
+		/* A platform covering a closed circuit has no physical end. Retain its
+		 * straight stopping sections rather than measuring around it twice. */
+		if (p.tile == origin.tile && p.td == origin.td) return origin.CountAhead() * origin.PieceLength();
+	}
+	return length;
+}
+
+/** The flat rail on this level belonging to the requested facility. */
+static const BuriedTrack *GetBuriedPlatformRail(int level, TileIndex tile, uint16_t facility)
+{
+	if (facility == UINT16_MAX) return nullptr;
+	const auto it = _buried_tracks.find({level, tile});
+	if (it == _buried_tracks.end() || it->second.facility != facility || it->second.uphill != DiagDirection::Invalid) return nullptr;
+	return &it->second;
+}
+
+/** A diagonal platform only occupies the recorded half-tracks, not the whole tile. */
+TrackBits GetBuriedPlatformTrackBits(const BuriedTrack &rail)
+{
+	if (rail.facility == UINT16_MAX) return TRACK_BIT_NONE;
+	return static_cast<TrackBits>(rail.bits & (rail.platform_bits != 0 ? rail.platform_bits : rail.bits));
+}
+
+bool IsBuriedPlatformPosition(int level, RailPlatformPosition p, uint16_t facility)
+{
+	if (!IsValidTrackdir(p.td)) return false;
+	const auto *rail = GetBuriedPlatformRail(level, p.tile, facility);
+	return rail != nullptr && HasBit(GetBuriedPlatformTrackBits(*rail), p.GetTrack());
+}
+
+std::optional<RailPlatformPosition> GetBuriedPlatformPosition(const UndergroundRouteStep &step, uint16_t facility)
+{
+	const RailPlatformPosition p{step.tile, step.direction};
+	if (step.entry_level != step.exit_level || !IsBuriedPlatformPosition(step.entry_level, p, facility)) return std::nullopt;
+	return p;
+}
+
+std::optional<RailPlatformPosition> GetBuriedPlatformPosition(const Train *part, uint16_t facility)
+{
+	const auto step = GetTrainBuriedPosition(part);
+	return step.has_value() ? GetBuriedPlatformPosition(*step, facility) : std::nullopt;
+}
+
+std::optional<RailPlatformPosition> NextBuriedPlatformPosition(int level, RailPlatformPosition p, uint16_t facility)
+{
+	if (!IsValidTrackdir(p.td)) return std::nullopt;
+	const auto *rail = GetBuriedPlatformRail(level, p.tile, facility);
+	if (rail == nullptr || !HasBit(GetBuriedPlatformTrackBits(*rail), p.GetTrack())) return std::nullopt;
+
+	const Trackdir next_nominal = NextTrackdir(p.td);
+	const TileIndex next = p.Next().tile;
+	if (!IsValidTile(next)) return std::nullopt;
+	const auto *next_rail = GetBuriedPlatformRail(level, next, facility);
+	if (next_rail == nullptr || rail->owner != next_rail->owner) return std::nullopt;
+
+	/* A platform is either a single rail or a parallel pair. Only one of
+	 * them can meet this edge, including where the platform bends. */
+	const TrackdirBits reachable = TrackBitsToTrackdirBits(GetBuriedPlatformTrackBits(*next_rail)) & DiagdirReachesTrackdirs(TrackdirToExitdir(p.td));
+	if (!HasExactlyOneBit(reachable)) return std::nullopt;
+	const Trackdir td = FindFirstTrackdir(reachable);
+	const bool turn_90 = td != next_nominal && (reachable & TrackdirCrossesTrackdirs(p.td)) != TRACKDIR_BIT_NONE;
+	if (rail->label != next_rail->label || turn_90) {
+		const RailType rt = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail->label));
+		const RailType next_rt = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(next_rail->label));
+		if (rt == INVALID_RAILTYPE || next_rt == INVALID_RAILTYPE || !IsCompatibleRail(next_rt, rt)) return std::nullopt;
+		if (turn_90 && Rail90DegTurnDisallowed(rt, next_rt, _settings_game.pf.forbid_90_deg)) return std::nullopt;
+	}
+	return RailPlatformPosition{next, td};
+}
+
+int GetBuriedPlatformLengthAhead(int level, RailPlatformPosition origin, uint16_t facility)
+{
+	if (!IsBuriedPlatformPosition(level, origin, facility)) return 0;
+
+	int length = origin.PieceLength();
+	int straight_length = length;
+	bool straight = true;
+	for (RailPlatformPosition p = origin;;) {
+		const auto next = NextBuriedPlatformPosition(level, p, facility);
+		if (!next.has_value()) return length;
+		/* As on the surface, a loop has no exit; use only its straight section. */
+		if (next->tile == origin.tile && next->td == origin.td) return straight_length;
+		length += next->PieceLength();
+		straight = straight && next->td == NextTrackdir(p.td);
+		if (straight) straight_length = length;
+		p = *next;
+	}
+}
+
+std::optional<RailPlatformPosition> GetBuriedPlatformPosition(int level, TileIndex tile, uint16_t facility, Direction dir)
+{
+	const auto *rail = GetBuriedPlatformRail(level, tile, facility);
+	if (rail == nullptr) return std::nullopt;
+	/* Facing direction alone cannot distinguish a pair of parallel half-tracks. */
+	std::optional<RailPlatformPosition> best;
+	int best_length = -1;
+	for (Track track : SetTrackBitIterator(GetBuriedPlatformTrackBits(*rail))) {
+		const Trackdir td = TrackDirectionToTrackdir(track, dir);
+		if (!IsValidTrackdir(td)) continue;
+		const RailPlatformPosition pos{tile, td};
+		const int length = GetBuriedPlatformLengthAhead(level, pos, facility);
+		if (length > best_length) {
+			best = pos;
+			best_length = length;
+		}
+	}
+	return best;
+}
+
+int GetBuriedPlatformLength(int level, RailPlatformPosition origin, uint16_t facility)
+{
+	const int ahead = GetBuriedPlatformLengthAhead(level, origin, facility);
+	if (ahead == 0) return 0;
+	return ahead + GetBuriedPlatformLengthAhead(level, origin.Reverse(), facility) - origin.PieceLength();
 }
 
 /* virtual */ uint Station::GetPlatformLength(TileIndex tile) const
@@ -828,6 +1014,7 @@ void Station::RecomputeCatchment(bool no_clear_nearby_lists)
 	}
 
 	if (this->rect.IsEmpty()) {
+		this->station_tiles = 0;
 		this->catchment_tiles.Reset();
 		return;
 	}
@@ -858,7 +1045,26 @@ void Station::RecomputeCatchment(bool no_clear_nearby_lists)
 		return;
 	}
 
-	this->catchment_tiles.Initialize(GetCatchmentRect());
+	Rect catchment_rect = GetCatchmentRect();
+	/* Bridge deck facilities are addressed by a separate tile list rather than
+	 * by the station's own rect. A drag can leave the rect covering fewer tiles
+	 * than that list, so widen the bitmap to cover every deck tile's catchment
+	 * before any SetTiles() call below. */
+	auto widen_for_deck = [&](const std::vector<TileIndex> &tiles, uint radius) {
+		for (TileIndex tile : tiles) {
+			catchment_rect.left   = std::min<int>(catchment_rect.left,   int(TileX(tile)) - int(radius));
+			catchment_rect.top    = std::min<int>(catchment_rect.top,    int(TileY(tile)) - int(radius));
+			catchment_rect.right  = std::max<int>(catchment_rect.right,  int(TileX(tile)) + int(radius));
+			catchment_rect.bottom = std::max<int>(catchment_rect.bottom, int(TileY(tile)) + int(radius));
+		}
+	};
+	widen_for_deck(this->bridge_platform_tiles, GetRailCatchmentRadius());
+	if (!this->bridge_road_stop_tiles.empty()) widen_for_deck(this->bridge_road_stop_tiles, this->GetCatchmentRadius());
+	catchment_rect.left   = std::max(catchment_rect.left, 0);
+	catchment_rect.top    = std::max(catchment_rect.top, 0);
+	catchment_rect.right  = std::min(catchment_rect.right, int(Map::MaxX()));
+	catchment_rect.bottom = std::min(catchment_rect.bottom, int(Map::MaxY()));
+	this->catchment_tiles.Initialize(catchment_rect);
 
 	/* Loop finding all station tiles */
 	TileArea ta(TileXY(this->rect.left, this->rect.top), TileXY(this->rect.right, this->rect.bottom));
@@ -897,17 +1103,15 @@ void Station::RecomputeCatchment(bool no_clear_nearby_lists)
 			++this->station_tiles;
 			this->catchment_tiles.SetTiles(TileArea(tile, 1, 1).Expand(rail_radius));
 		}
-		/* Buried road stops contribute the normal road catchment radius. */
-		if (this->buried_road_levels.contains(level)) {
-			const uint road_radius = this->GetCatchmentRadius();
-			for (const TileArea *area : {&this->bus_station, &this->truck_station}) {
-				for (TileIndex tile : *area) {
-					auto road = _buried_roads.find({level, tile});
-					if (road == _buried_roads.end() || road->second.facility != this->index.base() || road->second.stop_kind == 0) continue;
-					++this->station_tiles;
-					this->catchment_tiles.SetTiles(TileArea(tile, 1, 1).Expand(road_radius));
-				}
-			}
+	}
+
+	/* Use the actual stop lists: bus and truck bounding areas can overlap. */
+	const uint road_radius = this->GetCatchmentRadius();
+	for (const RoadStop *first : {this->bus_stops, this->truck_stops}) {
+		for (const RoadStop *stop = first; stop != nullptr; stop = stop->next) {
+			if (stop->level == INT16_MIN) continue;
+			++this->station_tiles;
+			this->catchment_tiles.SetTiles(TileArea(stop->xy, 1, 1).Expand(road_radius));
 		}
 	}
 
@@ -1067,6 +1271,16 @@ CommandCost StationRect::BeforeAddRect(TileIndex tile, int w, int h, StationRect
 {
 	TileArea ta(TileXY(left_a, top_a), TileXY(right_a, bottom_a));
 	const auto *st = BaseStation::Get(st_id);
+	if (Station::IsExpected(st)) {
+		const auto *station = Station::From(st);
+		/* The linked lists already exclude the removed stop even before its
+		 * buried map record is cleared. */
+		for (const RoadStop *first : {station->bus_stops, station->truck_stops}) {
+			for (const RoadStop *stop = first; stop != nullptr; stop = stop->next) {
+				if (stop->level != INT16_MIN && ta.Contains(stop->xy)) return true;
+			}
+		}
+	}
 	for (TileIndex tile : ta) {
 		for (auto level : st->buried_levels) {
 			auto it = _buried_tracks.find({level, tile});

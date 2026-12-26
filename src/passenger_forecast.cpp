@@ -32,18 +32,80 @@ namespace {
 
 using Action = PassengerForecastStep::Action;
 
-/** Order plans are immutable within a tick (commands are applied between ticks).
+/** Order plans are immutable until orders/timetables/settings change.
  * Building the step list used to dominate every single forecast. */
 struct PlanCache {
-	uint64_t tick = UINT64_MAX;
+	uint64_t version = UINT64_MAX;
 	CargoType cargo = INVALID_CARGO;
+	uint ticks_per_minute = 0;
+	bool depot_stops_train = false;
 	std::vector<PassengerForecastPlan> plans;
 	std::map<OrderListID, PassengerForecastExecutedPlan> executed;
 	std::map<OrderListID, size_t> indices;
 	std::set<OrderListID> visited;
+	/** Reverse Execute references: every cached root plan or executed copy that reads its timings. */
+	std::map<OrderListID, std::set<OrderListID>> referrers;
 };
 PlanCache _plan_cache;
+PlanCache _gui_plan_cache;
 std::atomic<uint64_t> _structure_version{1};
+
+/** Drop every cached root plan and executed-plan copy that depends on one order list. */
+void InvalidatePlanCacheForList(PlanCache &cache, OrderListID id)
+{
+	if (id == OrderListID::Invalid()) return;
+	const auto referred = cache.referrers.find(id);
+	if (cache.indices.find(id) == cache.indices.end() && !cache.executed.contains(id) && referred == cache.referrers.end()) return;
+
+	/* Editing a list also changes every executed schedule whose forecast includes it,
+	 * and every root plan that reaches any affected schedule through Execute steps. */
+	std::set<OrderListID> affected{id};
+	std::vector<OrderListID> pending{id};
+	for (size_t i = 0; i < pending.size(); ++i) {
+		const auto it = cache.referrers.find(pending[i]);
+		if (it == cache.referrers.end()) continue;
+		for (OrderListID referrer : it->second) {
+			if (affected.insert(referrer).second) pending.push_back(referrer);
+		}
+	}
+
+	auto drop_referrer = [&](OrderListID source, const std::vector<PassengerForecastStep> &steps) {
+		for (const PassengerForecastStep &step : steps) {
+			if (step.action != Action::Execute) continue;
+			const auto it = cache.referrers.find(step.execute_plan);
+			if (it == cache.referrers.end()) continue;
+			it->second.erase(source);
+			if (it->second.empty()) cache.referrers.erase(it);
+		}
+	};
+
+	for (OrderListID key : affected) {
+		const auto it = cache.executed.find(key);
+		if (it != cache.executed.end()) {
+			drop_referrer(key, it->second.orders);
+			cache.executed.erase(it);
+		}
+		cache.visited.erase(key);
+	}
+
+	bool removed = false;
+	auto &plans = cache.plans;
+	for (auto it = plans.begin(); it != plans.end();) {
+		if (affected.contains(it->id)) {
+			drop_referrer(it->id, it->orders);
+			it = plans.erase(it);
+			removed = true;
+		} else {
+			++it;
+		}
+	}
+	for (OrderListID key : affected) cache.referrers.erase(key);
+	if (removed) {
+		/* Removing entries from the vector shifts every following plan index. */
+		cache.indices.clear();
+		for (size_t i = 0; i < plans.size(); ++i) cache.indices.emplace(plans[i].id, i);
+	}
+}
 
 } // namespace
 
@@ -59,10 +121,40 @@ void BumpPassengerStructureVersion()
 
 void InvalidatePassengerForecastPlans()
 {
-	_plan_cache.tick = UINT64_MAX;
+	_plan_cache.version = UINT64_MAX;
+	_plan_cache.plans.clear();
+	_plan_cache.executed.clear();
 	_plan_cache.indices.clear();
 	_plan_cache.visited.clear();
+	_plan_cache.referrers.clear();
+	_gui_plan_cache.version = UINT64_MAX;
+	_gui_plan_cache.plans.clear();
+	_gui_plan_cache.executed.clear();
+	_gui_plan_cache.indices.clear();
+	_gui_plan_cache.visited.clear();
+	_gui_plan_cache.referrers.clear();
 	BumpPassengerStructureVersion();
+}
+
+/** Drop only the cached plans that read this order list's timings. */
+void InvalidatePassengerForecastPlan(OrderListID schedule)
+{
+	if (schedule == OrderListID::Invalid()) return;
+	InvalidatePlanCacheForList(_plan_cache, schedule);
+	InvalidatePlanCacheForList(_gui_plan_cache, schedule);
+}
+
+bool IsPassengerForecastPlanCached(OrderListID schedule, bool isolated)
+{
+	const PlanCache &cache = isolated ? _gui_plan_cache : _plan_cache;
+	const auto it = cache.indices.find(schedule);
+	return it != cache.indices.end() && it->second < cache.plans.size() && cache.plans[it->second].id == schedule;
+}
+
+bool IsPassengerForecastExecutedPlanCached(OrderListID schedule, bool isolated)
+{
+	const PlanCache &cache = isolated ? _gui_plan_cache : _plan_cache;
+	return cache.executed.contains(schedule);
 }
 
 namespace {
@@ -199,6 +291,14 @@ uint PassengerFareDistanceXY(uint x1, uint y1, uint x2, uint y2, uint external1,
 	return static_cast<uint>(std::abs(int64_t(x1) - int64_t(x2)) + std::abs(int64_t(y1) - int64_t(y2))) + external1 + external2;
 }
 
+/** A depot visit that does not interrupt a passenger ride. */
+bool IsPassengerThroughDepot(const Order &order, bool depot_stops_train)
+{
+	return order.IsType(OT_GOTO_DEPOT) && !order.IsExternalTripOrder() && !depot_stops_train && !order.IsRefit() &&
+			!order.GetDepotOrderType().Test(OrderDepotTypeFlag::Service) &&
+			(order.GetDepotActionType() & (ODATFB_HALT | ODATFB_SELL | ODATFB_UNBUNCH)) == 0;
+}
+
 PassengerForecastStep CapturePassengerForecastStep(const Order &order, CargoType cargo, uint ticks_per_minute, bool depot_stops_train)
 {
 	PassengerForecastStep step;
@@ -235,9 +335,7 @@ PassengerForecastStep CapturePassengerForecastStep(const Order &order, CargoType
 	if (step.external || order.IsType(OT_GOTO_STATION) || order.IsType(OT_GOTO_WAYPOINT)) {
 		step.action = Action::Move;
 		step.station = PassengerStop(order);
-	} else if (order.IsType(OT_GOTO_DEPOT) && !depot_stops_train && !order.IsRefit() &&
-			!order.GetDepotOrderType().Test(OrderDepotTypeFlag::Service) &&
-			(order.GetDepotActionType() & (ODATFB_HALT | ODATFB_SELL | ODATFB_UNBUNCH)) == 0) {
+	} else if (IsPassengerThroughDepot(order, depot_stops_train)) {
 		/* An ordinary depot unloads nothing; missing times only make the arrival uncertain. */
 		step.action = Action::Move;
 	} else {
@@ -278,7 +376,7 @@ PassengerForecast ForecastPassengerCalls(const PassengerForecastContext &ctx, co
 	/* Sales only consume the first two circuits; the third only supplies arrival
 	 * times for transfers. Reserve the upper bound so the walk never reallocates
 	 * a vector of call records on the way. */
-	result.calls.reserve(std::min<uint>(horizon, 3 * count + 8));
+	result.calls.reserve(std::min({horizon, work, 3 * count + 8}));
 	int64_t eta = 0, late = carrier.late;
 	int64_t travel_time_cum = 0;
 	uint32_t untimed_travel_steps = 0, unmeasured_travel_steps = 0;
@@ -427,8 +525,8 @@ PassengerForecast ForecastPassengerCalls(const PassengerForecastContext &ctx, co
 		}
 		if (step.station == StationID::Invalid()) continue;
 		const bool board = step.board && (!here || carrier.allow_current_boarding);
-		result.calls.push_back({step.station, offset, index, jumps, ride_epoch, arrival, eta, slot, slot_ready, dispatch, step.headway,
-				timed, board, step.alight, step.must_leave, step.deliver, here, travel_time_cum, untimed_travel_steps, unmeasured_travel_steps, number});
+		result.calls.emplace_back(step.station, offset, index, jumps, ride_epoch, arrival, eta, slot, slot_ready, dispatch, step.headway,
+				timed, board, step.alight, step.must_leave, step.deliver, here, travel_time_cum, untimed_travel_steps, unmeasured_travel_steps, number);
 		if (step.full_load) timed = false;
 	}
 	result.end_offset = offset;
@@ -446,39 +544,48 @@ PassengerForecast ForecastPassengerCalls(const PassengerForecastContext &ctx, co
 	return result;
 }
 
-std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle, CargoType cargo)
+std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle, CargoType cargo, bool isolated, uint max_circuits)
 {
 	if (vehicle.orders == nullptr || vehicle.cur_real_order_index >= vehicle.GetNumOrders()) return std::nullopt;
 
 	const uint ticks_per_minute = std::max<uint>(1, _settings_game.game_time.ticks_per_minute);
-	const bool depot_stops_train = _settings_game.vehicle.train_no_depot_temporary_stop;
+	const bool depot_stops_train = vehicle.type == VehicleType::Train && _settings_game.vehicle.train_no_depot_temporary_stop;
 
-	const uint64_t tick = _state_ticks.base();
-	if (_plan_cache.tick != tick || _plan_cache.cargo != cargo) {
-		_plan_cache.tick = tick;
-		_plan_cache.cargo = cargo;
-		_plan_cache.plans.clear();
-		_plan_cache.executed.clear();
-		_plan_cache.indices.clear();
-		_plan_cache.visited.clear();
+	PlanCache &cache = isolated ? _gui_plan_cache : _plan_cache;
+	const uint64_t version = PassengerStructureVersion();
+	if (cache.version != version || cache.cargo != cargo ||
+			cache.ticks_per_minute != ticks_per_minute || cache.depot_stops_train != depot_stops_train) {
+		cache.version = version;
+		cache.cargo = cargo;
+		cache.ticks_per_minute = ticks_per_minute;
+		cache.depot_stops_train = depot_stops_train;
+		cache.plans.clear();
+		cache.executed.clear();
+		cache.indices.clear();
+		cache.visited.clear();
+		cache.referrers.clear();
 	}
 	size_t plan_index;
-	if (const auto found = _plan_cache.indices.find(vehicle.orders->index); found != _plan_cache.indices.end()) {
+	if (const auto found = cache.indices.find(vehicle.orders->index); found != cache.indices.end()) {
 		plan_index = found->second;
 	} else {
 		PassengerForecastPlan plan;
 		plan.id = vehicle.orders->index;
 		plan.tariff = vehicle.orders->passenger_tariff;
 		plan.dispatch = vehicle.orders->GetScheduledDispatchScheduleSet();
+		plan.orders.reserve(vehicle.GetNumOrders());
 		for (const Order *order : vehicle.Orders()) {
 			plan.orders.push_back(CapturePassengerForecastStep(*order, cargo, ticks_per_minute, depot_stops_train));
+		}
+		for (const PassengerForecastStep &step : plan.orders) {
+			if (step.action == Action::Execute) cache.referrers[step.execute_plan].insert(plan.id);
 		}
 
 		/* Copy referenced schedules once, including nested references. */
 		std::vector<OrderListID> pending;
 		auto collect = [&](const std::vector<PassengerForecastStep> &steps) {
 			for (const auto &step : steps) {
-				if (step.action == Action::Execute && step.execute_plan != plan.id && _plan_cache.visited.insert(step.execute_plan).second) pending.push_back(step.execute_plan);
+				if (step.action == Action::Execute && step.execute_plan != plan.id && cache.visited.insert(step.execute_plan).second) pending.push_back(step.execute_plan);
 			}
 		};
 		collect(plan.orders);
@@ -486,15 +593,19 @@ std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle
 			const OrderList *list = OrderList::GetIfValid(pending[i]);
 			if (list == nullptr || !list->IsPlayerCreated() || list->IsScheduleGroup() || list->GetNumOrders() == 0) continue;
 			PassengerForecastExecutedPlan copy{{}, list->GetScheduledDispatchScheduleSet(), list->GetCompany(), list->IsPublic(), list->IsDispatchEnabled()};
+			copy.orders.reserve(list->GetNumOrders());
 			for (const Order *order : list->Orders()) {
 				copy.orders.push_back(CapturePassengerForecastStep(*order, cargo, ticks_per_minute, depot_stops_train));
 			}
+			for (const PassengerForecastStep &step : copy.orders) {
+				if (step.action == Action::Execute) cache.referrers[step.execute_plan].insert(list->index);
+			}
 			collect(copy.orders);
-			_plan_cache.executed.emplace(list->index, std::move(copy));
+			cache.executed.emplace(list->index, std::move(copy));
 		}
-		plan_index = _plan_cache.plans.size();
-		_plan_cache.indices.emplace(plan.id, plan_index);
-		_plan_cache.plans.push_back(std::move(plan));
+		plan_index = cache.plans.size();
+		cache.indices.emplace(plan.id, plan_index);
+		cache.plans.push_back(std::move(plan));
 	}
 
 	PassengerForecastCarrier carrier;
@@ -509,15 +620,17 @@ std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle
 	carrier.dispatch = vehicle.type != VehicleType::Road && vehicle.vehicle_flags.Test(VehicleFlag::ScheduledDispatch);
 	carrier.stays_at_station = vehicle.type != VehicleType::Road && Company::Get(vehicle.owner)->settings.remain_if_next_order_same_station;
 	carrier.waiting_here = vehicle.current_order.IsType(OT_WAITING);
-	const bool loading_here = vehicle.current_order.IsAnyLoadingType() && !vehicle.IsInExternalTrip();
-	carrier.loading_here = loading_here;
-	bool boarding_space = true;
-	for (const Vehicle *unit = vehicle.First(); unit != nullptr; unit = unit->Next()) {
-		if (unit->cargo_type != cargo || unit->cargo_cap == 0) continue;
-		boarding_space = unit->cargo.RemainingCount() < unit->cargo_cap || unit->cargo.UnloadCount() > 0;
-		break;
+	carrier.loading_here = vehicle.current_order.IsAnyLoadingType() && !vehicle.IsInExternalTrip();
+	/* Only the current loading call consults the first passenger coach.
+	 * Future calls are independent of the seats occupied right now. */
+	if (carrier.loading_here && PassengerLoadingOpen(vehicle)) {
+		carrier.allow_current_boarding = true;
+		for (const Vehicle *unit = vehicle.First(); unit != nullptr; unit = unit->Next()) {
+			if (unit->cargo_type != cargo || unit->cargo_cap == 0) continue;
+			carrier.allow_current_boarding = unit->cargo.RemainingCount() < unit->cargo_cap || unit->cargo.UnloadCount() > 0;
+			break;
+		}
 	}
-	carrier.allow_current_boarding = boarding_space && PassengerLoadingOpen(vehicle);
 	const OrderList *home = vehicle.IsExecutingSchedule() ? vehicle.GetPrimaryOrderList() : nullptr;
 	carrier.returns_home = home != nullptr && home != vehicle.orders && home->GetNumOrders() != 0;
 	if (vehicle.type != VehicleType::Road && vehicle.timetable_start != 0 && !vehicle.IsExecutingSchedule()) {
@@ -536,15 +649,12 @@ std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle
 	carrier.fixed_number = vehicle.fixed_service_number;
 	carrier.dispatch_number = vehicle.GetActiveDispatchServiceNumber();
 	carrier.suppress_number = vehicle.service_number_suppressed;
-	carrier.tariff = vehicle.passenger_tariff;
-	/* The forecast itself never prices a ride, but the query side reads this
-	 * field, so keep the live path consistent with the snapshot path. */
-	carrier.fare_aging_period = PassengerFareAgingPeriod(&vehicle);
 
-	PassengerForecastContext ctx{_state_ticks, false, &_plan_cache.plans, &_plan_cache.executed};
+	PassengerForecastContext ctx{_state_ticks, false, &cache.plans, &cache.executed};
 	static const std::atomic<bool> not_cancelled{false};
 	/* Ticket sales only need the same two-to-three circuits as before. A huge
 	 * work budget would make dispatch carriers forecast tens of thousands of steps. */
-	const uint work = vehicle.GetNumOrders() * 3 + 32;
+	const uint circuits = std::clamp<uint>(max_circuits, 1, 3);
+	const uint work = vehicle.GetNumOrders() * circuits + 32;
 	return ForecastPassengerCalls(ctx, carrier, work, not_cancelled);
 }

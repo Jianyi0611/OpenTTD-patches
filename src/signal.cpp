@@ -9,6 +9,7 @@
 
 #include "stdafx.h"
 #include "underground_rail.h"
+#include "underground_reservation.h"
 #include "debug.h"
 #include "station_map.h"
 #include "tunnelbridge_map.h"
@@ -200,6 +201,26 @@ public:
 	}
 
 	/**
+	 * Remove every entry belonging to one tile, regardless of direction.
+	 * Used when the tile's track layout changes so stored directions become stale.
+	 * @param tile tile whose entries should be removed
+	 * @return number of removed entries
+	 */
+	uint RemoveTile(TileIndex tile)
+	{
+		uint removed = 0;
+		for (uint i = 0; i < this->n;) {
+			if (this->data[i].tile == tile) {
+				this->data[i] = this->data[--this->n];
+				removed++;
+			} else {
+				i++;
+			}
+		}
+		return removed;
+	}
+
+	/**
 	 * Tries to find given tile and dir in the set
 	 * @param tile tile
 	 * @param dir and dir to find
@@ -259,18 +280,48 @@ static SmallSet<Trackdir, SIG_TBU_SIZE> _tbpset("_tbpset");         ///< set of 
 static SmallSet<DiagDirection, SIG_TBD_SIZE> _tbdset("_tbdset");    ///< set of open nodes in current signal block
 static SmallSet<DiagDirection, SIG_GLOB_SIZE> _globset("_globset"); ///< set of places to be updated in following runs
 
+struct BuriedSignalNode {
+	TileIndex tile;
+	int16_t level;
+	DiagDirection side; ///< The side of the piece facing this block.
+
+	auto operator<=>(const BuriedSignalNode &) const = default;
+};
+
+static std::set<BuriedSignalNode> _buried_signal_updates;
+static bool _buried_signal_blocks_dirty = false;
+
+void AddBuriedTrackToSignalBuffer(const UndergroundRouteStep &step)
+{
+	if (_buried_tracks.empty() && _unfinished_portals.empty()) return;
+	_buried_signal_updates.insert({step.tile, step.entry_level, TrackdirToExitdir(ReverseTrackdir(step.direction))});
+	_buried_signal_updates.insert({step.tile, step.exit_level, TrackdirToExitdir(step.direction)});
+}
+
+void InvalidateBuriedSignalBlocks()
+{
+	_buried_signal_blocks_dirty = true;
+}
+
+void ResetBuriedSignalBlocks()
+{
+	_buried_signal_updates.clear();
+	_buried_signal_blocks_dirty = false;
+}
+
 static uint _num_signals_evaluated; ///< Number of programmable pre-signals evaluated
 
-/** Check whether there is a train on rail, not in a depot */
+/** Check whether there is a train on this surface rail tile, not in a depot or underground layer */
 static bool IsTrainNotInDepot(const Train *t)
 {
-	return t->track != TRACK_BIT_DEPOT;
+	return t->track != TRACK_BIT_DEPOT && !IsTrainInUndergroundLayer(t);
 }
 
 /** Check whether there is a train only on ramp. */
 static bool IsTrainInWormholeTile(const TileIndex veh_tile, const TileIndex portal_tile)
 {
 	for (const Train *v : VehiclesOnTile<VehicleType::Train>(veh_tile)) {
+		if (IsTrainInUndergroundLayer(v)) continue;
 		/* Only look for front engine or last wagon. */
 		if ((v->Previous() != nullptr && v->Next() != nullptr)) continue;
 		if (portal_tile != TileVirtXY(v->x_pos, v->y_pos)) continue;
@@ -292,14 +343,19 @@ static bool IsTrainInWormholeTile(const TileIndex veh_tile, const TileIndex port
  * @param d1 direction (tile side) we are entering
  * @param t2 tile we are leaving
  * @param d2 direction (tile side) we are leaving
- * @return false iff reverse direction was in Todo set
+ * @return false iff the new direction is already in Todo set or reverse direction was in Todo set
  */
 static inline bool CheckAddToTodoSet(TileIndex t1, DiagDirection d1, TileIndex t2, DiagDirection d2)
 {
 	_globset.Remove(t1, d1); // it can be in Global but not in Todo
 	_globset.Remove(t2, d2); // remove in all cases
 
-	assert(!_tbdset.IsIn(t1, d1)); // it really shouldn't be there already
+	/* The same edge can be reached twice when the surface and buried search
+	 * frontiers meet again. Keep the pending entry and do not add it twice. */
+	if (_tbdset.IsIn(t1, d1)) {
+		_tbdset.Remove(t2, d2);
+		return false;
+	}
 
 	return !_tbdset.Remove(t2, d2);
 }
@@ -351,30 +407,124 @@ struct SigInfo {
 	uint num_green;
 	TileIndex out_signal_tile;
 	Trackdir out_signal_trackdir;
+	std::vector<UndergroundPathSignal> buried_heads;
 };
+
+/** Check this physical piece and collect a signal facing into the block. */
+static bool ExploreBuriedSignalPiece(SigInfo &info, const UndergroundRouteStep &step, const BuriedTrack *rail)
+{
+	if (!(info.flags & SF_TRAIN) && !_underground_reservations.IsFree(std::span(&step, 1))) info.flags |= SF_TRAIN;
+	if (rail == nullptr) return true;
+
+	const auto track = TrackdirToTrack(step.direction);
+	if ((rail->signals & TrackToTrackdirBits(track)) == 0) return true;
+	info.flags |= SF_PBS;
+	if (!HasBit(rail->one_way, track)) info.flags |= SF_JUNCTION;
+	const auto reverse = ReverseTrackdir(step.direction);
+	if (HasBit(rail->signals, reverse)) {
+		const UndergroundPathSignal head{step.tile, reverse, rail->level};
+		if (std::ranges::find(info.buried_heads, head) == info.buried_heads.end()) info.buried_heads.push_back(head);
+	}
+	return false;
+}
 
 /**
  * Search signal block
  *
  * @param owner owner whose signals we are updating
+ * @param seed optional buried edge that initiated the update
  * @return SigFlags
  */
-static SigInfo ExploreSegment(Owner owner)
+static SigInfo ExploreSegment(Owner owner, std::optional<BuriedSignalNode> seed = std::nullopt)
 {
 	SigInfo info;
+	std::vector<BuriedSignalNode> buried;
+	std::set<BuriedSignalNode> visited_buried;
+	std::set<std::pair<TileIndex, DiagDirection>> surface_outlets;
+	auto add_buried = [&](BuriedSignalNode node) {
+		if (!IsValidTile(node.tile) || !visited_buried.insert(node).second) return;
+		buried.push_back(node);
+	};
+	auto add_surface = [&](TileIndex mouth, DiagDirection outward) {
+		const auto next = AddTileIndexDiffCWrap(mouth, TileIndexDiffCByDiagDir(outward));
+		const auto side = ReverseDiagDir(outward);
+		if (IsValidTile(next) && surface_outlets.emplace(next, side).second && !_tbdset.IsIn(next, side)) {
+			/* The surface search may already be approaching this mouth from the
+			 * other side of a loop. Meet that frontier on the same physical edge
+			 * just as two surface branches would, without traversing it twice. */
+			if (!MaybeAddToTodoSet(next, side, mouth, outward)) info.flags |= SF_FULL;
+		}
+	};
+	if (seed) {
+		add_buried(*seed);
+		const auto mouth = GetBuriedRailPortal(seed->tile);
+		if (mouth && seed->level == mouth->entry_level && seed->side == ReverseDiagDir(TrackdirToExitdir(mouth->direction))) {
+			add_surface(seed->tile, seed->side);
+		} else {
+			const auto adjacent = AddTileIndexDiffCWrap(seed->tile, TileIndexDiffCByDiagDir(seed->side));
+			add_buried({adjacent, seed->level, ReverseDiagDir(seed->side)});
+		}
+	}
 
 	TileIndex tile = INVALID_TILE; // Stop GCC from complaining about a possibly uninitialized variable (issue #8280).
 	DiagDirection enterdir = DiagDirection::Invalid;
 
-	while (_tbdset.Get(&tile, &enterdir)) { // tile and enterdir are initialized here, unless I'm mistaken.
+	while (!(info.flags & SF_FULL) && (!buried.empty() || _tbdset.Get(&tile, &enterdir))) {
+		if (!buried.empty()) {
+			const auto node = buried.back();
+			buried.pop_back();
+			const auto travel = ReverseDiagDir(node.side);
+			const auto mouth = GetBuriedRailPortal(node.tile);
+			if (mouth && mouth->entry_level == node.level && TrackdirToTrack(mouth->direction) == DiagDirToDiagTrack(travel) &&
+					IsOneSignalBlock(owner, GetTileOwner(node.tile))) {
+				_buried_signal_updates.erase(node);
+				const auto inward = TrackdirToExitdir(mouth->direction);
+				const auto rail = _buried_tracks.find({node.level, node.tile});
+				const BuriedTrack *companion = rail != _buried_tracks.end() && rail->second.owner == GetTileOwner(node.tile).base() ? &rail->second : nullptr;
+				info.flags |= SF_PBS; // Crossing this mouth always requires an underground path reservation.
+				const UndergroundRouteStep step{node.tile, DiagDirToDiagTrackdir(travel), node.level, node.level};
+				if (!ExploreBuriedSignalPiece(info, step, companion)) continue;
+				if (travel == inward) {
+					const auto next = AddTileIndexDiffCWrap(node.tile, TileIndexDiffCByDiagDir(travel));
+					add_buried({next, node.level, node.side});
+				} else {
+					add_surface(node.tile, travel);
+				}
+				continue;
+			}
+
+			const auto rail = FindBuriedTile(node.level, node.tile);
+			if (rail == _buried_tracks.end() || !IsOneSignalBlock(owner, Owner{rail->second.owner})) continue;
+			_buried_signal_updates.erase(node);
+			const auto bits = static_cast<TrackBits>(rail->second.bits);
+			const auto reachable = bits & DiagdirReachesTracks(travel);
+			if (reachable != TRACK_BIT_NONE && TracksOverlap(bits)) info.flags |= SF_JUNCTION;
+			for (Track track : SetTrackBitIterator(reachable)) {
+				const auto step = GetBuriedRailStep(rail->second, node.level, TrackEnterdirToTrackdir(track, travel));
+				if (!step || !ExploreBuriedSignalPiece(info, *step, &rail->second)) continue;
+				const auto exit = TrackdirToExitdir(step->direction);
+				const auto next = AddTileIndexDiffCWrap(node.tile, TileIndexDiffCByDiagDir(exit));
+				add_buried({next, step->exit_level, ReverseDiagDir(exit)});
+				/* A trailing turnout also connects the other entry leg to this block. */
+				for (Track other : SetTrackBitIterator(bits & DiagdirReachesTracks(ReverseDiagDir(exit)))) {
+					if (other == track) continue;
+					const auto td = TrackEnterdirToTrackdir(other, ReverseDiagDir(exit));
+					add_buried({node.tile, node.level, TrackdirToExitdir(td)});
+				}
+			}
+			continue;
+		}
 		TileIndex oldtile = tile; // tile we are leaving
 		DiagDirection exitdir = enterdir == DiagDirection::Invalid ? DiagDirection::Invalid : ReverseDiagDir(enterdir); // expected new exit direction (for straight line)
 
 		switch (GetTileType(tile)) {
+			case TileType::Station:
 			case TileType::Railway: {
+				const bool station = IsTileType(tile, TileType::Station);
+				if (station && (!HasStationRail(tile) || IsStationTileBlocked(tile))) continue;
 				if (!IsOneSignalBlock(owner, GetTileOwner(tile))) continue;
 
-				if (IsRailDepot(tile)) {
+				if (!station && IsRailDepot(tile)) {
 					if (enterdir == DiagDirection::Invalid) { // from 'inside' - train just entered or left the depot
 						info.flags |= SF_JUNCTION;
 						if (!(info.flags & SF_TRAIN) && HasVehicleOnTile<VehicleType::Train>(tile, IsTrainNotInDepot)) info.flags |= SF_TRAIN;
@@ -392,10 +542,11 @@ static SigInfo ExploreSegment(Owner owner)
 				}
 
 				assert(IsValidDiagDirection(enterdir));
-				TrackBits tracks = GetTrackBits(tile); // trackbits of tile
+				TrackBits tracks = station ? GetRailStationTrackBits(tile) : GetTrackBits(tile); // trackbits of tile
 				TrackBits tracks_masked = static_cast<TrackBits>(tracks & _enterdir_to_trackbits[enterdir]); // only accessible trackbits
 
-				if (tracks == TRACK_BIT_HORZ || tracks == TRACK_BIT_VERT) { // there is exactly one accessible track, no need to check
+				if (station || tracks == TRACK_BIT_HORZ || tracks == TRACK_BIT_VERT) { // there is exactly one accessible track, no need to check
+					if (tracks_masked == TRACK_BIT_NONE) continue;
 					tracks = tracks_masked;
 					/* If no train detected yet, and there is not no train -> there is a train -> set the flag */
 					if (!(info.flags & SF_TRAIN) && EnsureNoTrainOnTrackBits(tile, tracks).Failed()) info.flags |= SF_TRAIN;
@@ -418,7 +569,7 @@ static SigInfo ExploreSegment(Owner owner)
 								info.flags |= SF_PBS | SF_JUNCTION;
 							} else {
 								if (IsPbsSignalNonExtended(sig)) info.flags |= SF_PBS;
-								if (IsPbsSignal(sig) && (GetRailReservationTrackBits(tile) & TrackToTrackBits(track)) != TRACK_BIT_NONE) {
+								if (IsPbsSignal(sig) && (GetReservedTrackbits(tile) & TrackToTrackBits(track)) != TRACK_BIT_NONE) {
 									/* Effectively PBS signal is already reserved */
 									info.flags |= SF_JUNCTION;
 									if (_extra_aspects > 0 && GetSignalStateByTrackdir(tile, reversedir) == SignalState::Green && !IsRailSpecialSignalAspect(tile, track)) {
@@ -485,16 +636,6 @@ static SigInfo ExploreSegment(Owner owner)
 
 				continue; // continue the while() loop
 				}
-
-			case TileType::Station:
-				if (!HasStationRail(tile)) continue;
-				if (!IsOneSignalBlock(owner, GetTileOwner(tile))) continue;
-				if (DiagDirToAxis(enterdir) != GetRailStationAxis(tile)) continue; // different axis
-				if (IsStationTileBlocked(tile)) continue; // 'eye-candy' station tile
-
-				if (!(info.flags & SF_TRAIN) && HasVehicleOnTile<VehicleType::Train>(tile, IsTrainNotInDepot)) info.flags |= SF_TRAIN;
-				tile += TileOffsByDiagDir(exitdir);
-				break;
 
 			case TileType::Road:
 				if (!IsLevelCrossing(tile)) continue;
@@ -618,6 +759,14 @@ static SigInfo ExploreSegment(Owner owner)
 				continue; // continue the while() loop
 				}
 
+			case TileType::Object: {
+				const auto mouth = GetBuriedRailPortal(tile);
+				if (mouth && TrackdirToExitdir(mouth->direction) == exitdir && IsOneSignalBlock(owner, GetTileOwner(tile))) {
+					add_buried({tile, mouth->entry_level, enterdir});
+				}
+				continue;
+			}
+
 			default:
 				continue; // continue the while() loop
 		}
@@ -687,21 +836,24 @@ uint8_t GetForwardAspectFollowingTrack(TileIndex tile, Trackdir trackdir)
 	}
 	while (true) {
 		switch (GetTileType(tile)) {
+			case TileType::Station:
 			case TileType::Railway: {
+				const bool station = IsTileType(tile, TileType::Station);
+				if (station && (!HasStationRail(tile) || IsStationTileBlocked(tile))) return 0;
 				if (!IsOneSignalBlock(owner, GetTileOwner(tile))) return 0;
 
-				if (IsRailDepot(tile)) {
+				if (!station && IsRailDepot(tile)) {
 					return 0;
 				}
 
-				TrackBits tracks = GetTrackBits(tile); // trackbits of tile
+				TrackBits tracks = station ? GetRailStationTrackBits(tile) : GetTrackBits(tile); // trackbits of tile
 				TrackBits tracks_masked = (TrackBits)(tracks & _enterdir_to_trackbits[enterdir]); // only incidating trackbits
 
 				if (tracks_masked == TRACK_BIT_NONE) return 0; // no incidating track
-				if (tracks == TRACK_BIT_HORZ || tracks == TRACK_BIT_VERT) tracks = tracks_masked;
+				if (station || tracks == TRACK_BIT_HORZ || tracks == TRACK_BIT_VERT) tracks = tracks_masked;
 
 				if (!HasAtMostOneBit(tracks)) {
-					TrackBits reserved_bits = GetRailReservationTrackBits(tile) & tracks_masked;
+					TrackBits reserved_bits = GetReservedTrackbits(tile) & tracks_masked;
 					if (reserved_bits == TRACK_BIT_NONE) return 0; // no reservation on junction
 					tracks = reserved_bits;
 				}
@@ -728,15 +880,6 @@ uint8_t GetForwardAspectFollowingTrack(TileIndex tile, Trackdir trackdir)
 
 				break;
 			}
-
-			case TileType::Station:
-				if (!HasStationRail(tile)) return 0;
-				if (!IsOneSignalBlock(owner, GetTileOwner(tile))) return 0;
-				if (DiagDirToAxis(enterdir) != GetRailStationAxis(tile)) return 0; // different axis
-				if (IsStationTileBlocked(tile)) return 0; // 'eye-candy' station tile
-
-				tile += TileOffsByDiagDir(exitdir);
-				break;
 
 			case TileType::Road:
 				if (!IsLevelCrossing(tile)) return 0;
@@ -837,9 +980,24 @@ static void UpdateSignalsAroundSegment(SigInfo info)
 	Trackdir trackdir = INVALID_TRACKDIR;
 	Track track = INVALID_TRACK;
 
-	if (_tbuset.Items() > 1) info.flags |= SF_JUNCTION;
+	if (_tbuset.Items() + info.buried_heads.size() > 1) info.flags |= SF_JUNCTION;
 	if (_settings_game.vehicle.train_braking_model == TBM_REALISTIC) {
 		if (info.flags & SF_JUNCTION) info.flags |= SF_TRAIN;
+	}
+
+	for (const auto &[head_tile, facing, level] : info.buried_heads) {
+		auto &rail = _buried_tracks.at({level, head_tile});
+		const auto piece = TrackdirToTrack(facing);
+		const auto style = rail.signal_styles[piece];
+		/* A reserved path supplies its own aspects. Only an unambiguous
+		 * one-way block may also show green with no reservation. */
+		const bool green = !(info.flags & (SF_TRAIN | SF_JUNCTION)) && HasBit(rail.one_way, piece) &&
+				rail.legacy_signal == BuriedLegacySignal::None && !HasBit(_signal_style_masks.no_auto_green | _signal_style_masks.combined_normal_shunt, style) &&
+				GetBuriedSignalProgram(rail, piece) == nullptr;
+		if (green != HasBit(rail.auto_green, facing)) {
+			AssignBit(rail.auto_green, facing, green);
+			MarkTileDirtyByTile(head_tile, VMDF_NOT_MAP_MODE, 0, level);
+		}
 	}
 
 	auto consider_occupied = [&](bool pbs) {
@@ -906,7 +1064,7 @@ static void UpdateSignalsAroundSegment(SigInfo info)
 		SignalState newstate = SignalState::Green;
 
 		/* Don't change signal state if tile is reserved in PBS mode (PBS signal or realistic braking mode) */
-		if (IsPbsSignal(sig) && HasBit(GetRailReservationTrackBits(tile), track)) {
+		if (IsPbsSignal(sig) && HasBit(GetReservedTrackbits(tile), track)) {
 			if (_extra_aspects > 0 && GetSignalStateByTrackdir(tile, trackdir) == SignalState::Green && !IsRailSpecialSignalAspect(tile, track)) {
 				uint8_t aspect = GetForwardAspectAndIncrement(info, tile, trackdir, IsRailCombinedNormalShuntSignalStyle(tile, TrackdirToTrack(trackdir)));
 				uint8_t old_aspect = GetSignalAspect(tile, track);
@@ -1165,6 +1323,46 @@ void UpdateSignalsInBuffer()
 		UpdateSignalsInBuffer(_last_owner);
 		_last_owner = INVALID_OWNER; // invalidate
 	}
+
+	if (_buried_signal_blocks_dirty) {
+		_buried_signal_blocks_dirty = false;
+		for (const auto &[tile, label] : _unfinished_portals) {
+			if (const auto portal = GetBuriedRailPortal(tile)) AddBuriedTrackToSignalBuffer(*portal);
+		}
+		for (auto &[key, rail] : _buried_tracks) {
+			rail.auto_green &= rail.signals;
+			for (Trackdir dir : SetTrackdirBitIterator(static_cast<TrackdirBits>(rail.signals))) {
+				if (const auto piece = GetBuriedRailStep(rail, rail.level, dir)) AddBuriedTrackToSignalBuffer(*piece);
+			}
+		}
+	}
+
+	/* Reservation transactions only queue edges. Read the claims once the
+	 * transaction has published its final footprint (including rollbacks). */
+	while (!_buried_signal_updates.empty()) {
+		const auto node = *_buried_signal_updates.begin();
+		_buried_signal_updates.erase(_buried_signal_updates.begin());
+		if (!IsValidTile(node.tile)) continue;
+		Owner owner = INVALID_OWNER;
+		const auto mouth = GetBuriedRailPortal(node.tile);
+		if (mouth && mouth->entry_level == node.level) {
+			owner = GetTileOwner(node.tile);
+		} else if (const auto rail = FindBuriedTile(node.level, node.tile); rail != _buried_tracks.end()) {
+			owner = Owner{rail->second.owner};
+		}
+		if (!Company::IsValidID(owner)) continue;
+
+		_num_signals_evaluated = 0;
+		_last_owner = owner;
+		SigInfo info = ExploreSegment(owner, node);
+		if (info.flags & SF_FULL) {
+			ResetSignalUpdateSets();
+		} else {
+			UpdateSignalsAroundSegment(std::move(info));
+			if (!_globset.IsEmpty()) UpdateSignalsInBuffer(owner);
+		}
+		_last_owner = INVALID_OWNER;
+	}
 }
 
 /**
@@ -1243,6 +1441,17 @@ void AddSideToSignalBuffer(TileIndex tile, DiagDirection side, Owner owner)
 }
 
 /**
+ * Discard pending signal updates starting at one tile before its track layout
+ * changes in a way that makes the recorded direction meaningless, e.g. when
+ * plain rail is replaced by a rail depot.
+ * @param tile tile whose pending entries should be discarded
+ */
+void RemoveTileFromSignalBuffer(TileIndex tile)
+{
+	_globset.RemoveTile(tile);
+}
+
+/**
  * Update signals, starting at one side of a tile
  * Will check tile next to this at opposite side too
  *
@@ -1314,7 +1523,7 @@ void CheckRemoveSignalsFromTile(TileIndex tile)
 {
 	if (!HasSignals(tile)) return;
 
-	TrackBits tb = GetTrackBits(tile);
+	TrackBits tb = GetSignallableTrackBits(tile);
 	Track tr;
 	while ((tr = RemoveFirstTrack(&tb)) != INVALID_TRACK) {
 		if (HasSignalOnTrack(tile, tr)) CheckRemoveSignal(tile, tr);
@@ -1351,6 +1560,7 @@ void CheckRemoveSignal(TileIndex tile, Track track)
 uint8_t GetSignalAspectGeneric(TileIndex tile, Trackdir trackdir, bool check_non_inc_style)
 {
 	switch (GetTileType(tile)) {
+		case TileType::Station:
 		case TileType::Railway:
 			if (HasSignalOnTrackdir(tile, trackdir) && GetSignalStateByTrackdir(tile, trackdir) == SignalState::Green) {
 				uint8_t aspect = GetSignalAspect(tile, TrackdirToTrack(trackdir));
@@ -1377,7 +1587,7 @@ uint8_t GetSignalAspectGeneric(TileIndex tile, Trackdir trackdir, bool check_non
 
 void AdjustSignalAspectIfNonIncStyleIntl(TileIndex tile, Track track, uint8_t &aspect)
 {
-	if (IsTileType(tile, TileType::Railway)) {
+	if (IsPlainRailTile(tile) || IsDiagonalRailStationTile(tile)) {
 		uint8_t style = GetSignalStyle(tile, track);
 		if (HasBit(_signal_style_masks.combined_normal_shunt, style)) {
 			aspect--;
@@ -1421,21 +1631,24 @@ void PropagateAspectChange(TileIndex tile, Trackdir trackdir, uint8_t aspect)
 	}
 	while (true) {
 		switch (GetTileType(tile)) {
+			case TileType::Station:
 			case TileType::Railway: {
+				const bool station = IsTileType(tile, TileType::Station);
+				if (station && (!HasStationRail(tile) || IsStationTileBlocked(tile))) return;
 				if (!IsOneSignalBlock(owner, GetTileOwner(tile))) return;
 
-				if (IsRailDepot(tile)) {
+				if (!station && IsRailDepot(tile)) {
 					return;
 				}
 
-				TrackBits tracks = GetTrackBits(tile); // trackbits of tile
+				TrackBits tracks = station ? GetRailStationTrackBits(tile) : GetTrackBits(tile); // trackbits of tile
 				TrackBits tracks_masked = (TrackBits)(tracks & _enterdir_to_trackbits[enterdir]); // only incidating trackbits
 
 				if (tracks_masked == TRACK_BIT_NONE) return; // no incidating track
-				if (tracks == TRACK_BIT_HORZ || tracks == TRACK_BIT_VERT) tracks = tracks_masked;
+				if (station || tracks == TRACK_BIT_HORZ || tracks == TRACK_BIT_VERT) tracks = tracks_masked;
 
 				if (!HasAtMostOneBit(tracks)) {
-					TrackBits reserved_bits = GetRailReservationTrackBits(tile) & tracks_masked;
+					TrackBits reserved_bits = GetReservedTrackbits(tile) & tracks_masked;
 					if (reserved_bits == TRACK_BIT_NONE) return; // no reservation on junction
 					tracks = reserved_bits;
 				}
@@ -1473,15 +1686,6 @@ void PropagateAspectChange(TileIndex tile, Trackdir trackdir, uint8_t aspect)
 
 				break;
 			}
-
-			case TileType::Station:
-				if (!HasStationRail(tile)) return;
-				if (!IsOneSignalBlock(owner, GetTileOwner(tile))) return;
-				if (DiagDirToAxis(enterdir) != GetRailStationAxis(tile)) return; // different axis
-				if (IsStationTileBlocked(tile)) return; // 'eye-candy' station tile
-
-				tile += TileOffsByDiagDir(exitdir);
-				break;
 
 			case TileType::Road:
 				if (!IsLevelCrossing(tile)) return;
@@ -1627,6 +1831,7 @@ void FlushDeferredAspectUpdates()
 		TileIndex tile = iter->first;
 		Trackdir trackdir = iter->second;
 		switch (GetTileType(tile)) {
+			case TileType::Station:
 			case TileType::Railway:
 				if (HasSignalOnTrackdir(tile, trackdir) && GetSignalStateByTrackdir(tile, trackdir) == SignalState::Green && GetSignalAspect(tile, TrackdirToTrack(trackdir)) == 0) {
 					uint8_t aspect = GetForwardAspectFollowingTrackAndIncrement(tile, trackdir, IsRailCombinedNormalShuntSignalStyle(tile, TrackdirToTrack(trackdir)));
@@ -1743,7 +1948,7 @@ void DetermineCombineNormalShuntModeWithLookahead(Train *v, TileIndex tile, Trac
 				TileIndex new_tile = ft.new_tile;
 				Trackdir new_trackdir = FindFirstTrackdir(ft.new_td_bits);
 
-				if (!(IsTileType(new_tile, TileType::Railway) && HasSignalOnTrackdir(new_tile, new_trackdir) && !IsNoEntrySignal(new_tile, TrackdirToTrack(new_trackdir)) &&
+				if (!(HasSignalOnTrackdir(new_tile, new_trackdir) && !IsNoEntrySignal(new_tile, TrackdirToTrack(new_trackdir)) &&
 						HasBit(_signal_style_masks.next_only, GetSignalStyle(new_tile, TrackdirToTrack(new_trackdir))))) {
 					/* Didn't find a shunt signal at the end of the reservation */
 					return;
@@ -1759,7 +1964,7 @@ void DetermineCombineNormalShuntModeWithLookahead(Train *v, TileIndex tile, Trac
 					}
 					if (IsTunnelBridgeWithSignalSimulation(t)) return;
 
-					if (IsTileType(t, TileType::Railway) && HasSignalOnTrackdir(t, td)) {
+					if (HasSignalOnTrackdir(t, td)) {
 						/* Found first signal on exit from bay where reservation ends */
 						if (HasBit(_signal_style_masks.next_only, GetSignalStyle(t, TrackdirToTrack(td)))) {
 							/* Shunt signal, use shunt route */
@@ -1806,8 +2011,8 @@ void FlushDeferredDetermineCombineNormalShuntMode(Train *v)
 void UpdateAllSignalAspects()
 {
 	for (TileIndex tile(0); tile != Map::Size(); ++tile) {
-		if (IsTileType(tile, TileType::Railway) && HasSignals(tile)) {
-			TrackBits bits = GetTrackBits(tile);
+		if (HasSignals(tile)) {
+			TrackBits bits = GetSignallableTrackBits(tile);
 			do {
 				Track track = RemoveFirstTrack(&bits);
 				if (HasSignalOnTrack(tile, track)) {
@@ -1866,7 +2071,7 @@ static bool RemapNewSignalStyles(const std::array<NewSignalStyleMapping, MAX_NEW
 
 		const uint32_t map_size = Map::Size();
 		for (TileIndex t(0); t < map_size; t++) {
-			if (IsTileType(t, TileType::Railway) && HasSignals(t)) {
+			if (HasSignals(t)) {
 				for (Track track : { TRACK_LOWER, TRACK_UPPER }) {
 					uint8_t old_style = GetSignalStyle(t, track);
 					if (old_style > 0) usage_table[old_style - 1] = true;
@@ -1930,7 +2135,7 @@ static bool RemapNewSignalStyles(const std::array<NewSignalStyleMapping, MAX_NEW
 		}
 		const uint32_t map_size = Map::Size();
 		for (TileIndex t(0); t < map_size; t++) {
-			if (IsTileType(t, TileType::Railway) && HasSignals(t)) {
+			if (HasSignals(t)) {
 				for (Track track : { TRACK_LOWER, TRACK_UPPER }) {
 					uint8_t old_style = GetSignalStyle(t, track);
 					uint8_t new_style = remap_table[old_style];
@@ -2126,8 +2331,8 @@ void UpdateAllSignalReserveThroughBits()
 {
 	TileIndex tile(0);
 	do {
-		if (IsTileType(tile, TileType::Railway) && HasSignals(tile)) {
-			TrackBits bits = GetTrackBits(tile);
+		if (HasSignals(tile)) {
+			TrackBits bits = GetSignallableTrackBits(tile);
 			do {
 				Track track = RemoveFirstTrack(&bits);
 				if (HasSignalOnTrack(tile, track)) {
@@ -2140,7 +2345,7 @@ void UpdateAllSignalReserveThroughBits()
 
 void UpdateSignalSpecialPropagationFlag(TileIndex tile, Track track, const struct TraceRestrictProgram *prog, bool update_signal)
 {
-	if (IsTileType(tile, TileType::Railway)) {
+	if (IsPlainRailTile(tile) || IsDiagonalRailStationTile(tile)) {
 		UpdateRailSignalSpecialPropagationFlag(tile, track, prog, update_signal);
 	} else {
 		UpdateTunnelBridgeSignalSpecialPropagationFlag(tile, track, prog, update_signal);
@@ -2185,8 +2390,8 @@ void UpdateAllSignalsSpecialPropagationFlag()
 {
 	TileIndex tile(0);
 	do {
-		if (IsTileType(tile, TileType::Railway) && HasSignals(tile)) {
-			TrackBits bits = GetTrackBits(tile);
+		if (HasSignals(tile)) {
+			TrackBits bits = GetSignallableTrackBits(tile);
 			do {
 				Track track = RemoveFirstTrack(&bits);
 				if (HasSignalOnTrack(tile, track)) {

@@ -140,6 +140,17 @@ void AfterLoadStations()
 		st->buried_levels.insert(rail.level);
 		rail_buried_stations.insert(st->index.base());
 	}
+	/* Buried road stops also live in buried_levels and determine whether the
+	 * station enters the layered catchment, so rebuild their levels here before
+	 * Station::RecomputeCatchmentForAll() runs; RebuildBuriedRoadFacilities()
+	 * later repeats this after repairing half-road records. */
+	for (const auto &[key, road] : _buried_roads) {
+		if (road.facility == UINT16_MAX) continue;
+		Station *st = Station::GetIfValid(StationID{road.facility});
+		if (st == nullptr) continue;
+		st->buried_road_levels.insert(road.level);
+		st->buried_levels.insert(road.level);
+	}
 	for (Waypoint *wp : Waypoint::Iterate()) {
 		if (wp->bridge_ramp == INVALID_TILE) continue;
 		if (!wp->IsInUse() && wp->bridge_waypoint_tiles.empty() && wp->bridge_waypoint_styles.empty()) continue;
@@ -283,17 +294,23 @@ void AfterLoadRoadStops()
 		rs->GetEntry(DiagDirection::NE).Rebuild(rs);
 		rs->GetEntry(DiagDirection::NW).Rebuild(rs);
 	}
-	/* Buried drive-through stops have no surface tile to run Entry::Rebuild()
-	 * over, but a vehicle saved mid-stop still carries the stop state and will
-	 * call Leave() on the entry. Recover the occupancy from the vehicles so the
-	 * leave does not underflow a freshly zeroed entry. */
+	/* Buried and bridge-deck drive-through stops have no surface tile to run
+	 * Entry::Rebuild() over, but a vehicle saved mid-stop still carries the
+	 * stop state and will call Leave() on the entry. Recover the occupancy from
+	 * the vehicles so the leave does not underflow a freshly zeroed entry. */
 	for (RoadStop *rs : RoadStop::Iterate()) {
-		if (!rs->IsBuried() || !rs->IsDriveThroughStop()) continue;
+		if ((!rs->IsBuried() && !rs->IsDeckStop()) || !rs->IsDriveThroughStop()) continue;
 		if (!rs->status.Test(RoadStop::RoadStopStatusFlag::BaseEntry)) continue;
 		rs->GetEntry(DiagDirection::NE).AdjustOccupation(-static_cast<int>(rs->GetEntry(DiagDirection::NE).GetOccupied()));
 		rs->GetEntry(DiagDirection::NW).AdjustOccupation(-static_cast<int>(rs->GetEntry(DiagDirection::NW).GetOccupied()));
 		for (const RoadVehicle *rv : RoadVehicle::Iterate()) {
-			if (!rv->IsPrimaryVehicle() || !IsInsideMM(rv->state, RVSB_IN_DT_ROAD_STOP, RVSB_IN_DT_ROAD_STOP_END)) continue;
+			if (!rv->IsPrimaryVehicle() || rv->vehstatus.Test(VehState::Crashed)) continue;
+			if (rs->IsBuried()) {
+				if (!IsInsideMM(rv->state, RVSB_IN_DT_ROAD_STOP, RVSB_IN_DT_ROAD_STOP_END)) continue;
+			} else {
+				if (rv->state != RVSB_WORMHOLE) continue;
+				if (!rv->current_order.IsAnyLoadingType() && !rv->current_order.IsType(OT_LEAVESTATION)) continue;
+			}
 			if (GetRoadStopForVehicle(rv) != rs) continue;
 			rs->GetEntry(rv).AdjustOccupation(static_cast<int>(rv->gcache.cached_total_length));
 		}
@@ -322,14 +339,19 @@ static void RebuildBridgeRoadStops()
 			}
 		}
 		std::vector<TileIndex> tiles;
-		for (TileIndex tile : st->bridge_road_stop_tiles) {
+		std::vector<uint16_t> styles;
+		for (size_t i = 0; i < st->bridge_road_stop_tiles.size(); ++i) {
+			const TileIndex tile = st->bridge_road_stop_tiles[i];
 			const auto it = stops.find(tile);
 			if (it == stops.end()) continue;
 			if (!IsBridgeAbove(tile) || GetTunnelBridgeTransportType(GetNorthernBridgeEnd(tile)) != TransportType::Road) continue;
 			it->second->deck_ramp = GetNorthernBridgeEnd(tile);
 			tiles.push_back(tile);
+			/* Saves without the style vector fall back to the default layout. */
+			styles.push_back(i < st->bridge_road_stop_styles.size() ? st->bridge_road_stop_styles[i] : 0);
 		}
 		st->bridge_road_stop_tiles = std::move(tiles);
+		st->bridge_road_stop_styles = std::move(styles);
 		st->IndexBridgeRoadStop(true);
 	}
 	/* A deck stop is a one-tile drive-through like a buried one. */
@@ -945,11 +967,16 @@ struct PassengerRouteHandler final : TypedSaveLoadStructHandler<PassengerRouteHa
 			NSL("destination", SLE_VAR(PassengerRouteHint, destination, SLE_UINT16)),
 			NSL("tick", SLE_VAR(PassengerRouteHint, tick, SLE_UINT64)),
 			NSL("legs", SLE_VAR(PassengerRouteHint, legs, SLE_UINT8)),
-			NSL("vehicle", SLE_ARR(PassengerRouteHint, vehicle, SLE_UINT32, 2)),
-			NSL("schedule", SLE_ARR(PassengerRouteHint, schedule, SLE_UINT16, 2)),
-			NSL("cursor", SLE_ARR(PassengerRouteHint, cursor, SLE_UINT16, 2)),
-			NSL("board", SLE_ARR(PassengerRouteHint, board, SLE_UINT16, 2)),
-			NSL("leave", SLE_ARR(PassengerRouteHint, leave, SLE_UINT16, 2)),
+			NSL("vehicle", SLE_CONDARR_X(PassengerRouteHint, vehicle, SLE_UINT32, 2, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 7, 21))),
+			NSL("vehicle", SLE_CONDARR_X(PassengerRouteHint, vehicle, SLE_UINT32, 4, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 22))),
+			NSL("schedule", SLE_CONDARR_X(PassengerRouteHint, schedule, SLE_UINT16, 2, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 7, 21))),
+			NSL("schedule", SLE_CONDARR_X(PassengerRouteHint, schedule, SLE_UINT16, 4, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 22))),
+			NSL("cursor", SLE_CONDARR_X(PassengerRouteHint, cursor, SLE_UINT16, 2, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 7, 21))),
+			NSL("cursor", SLE_CONDARR_X(PassengerRouteHint, cursor, SLE_UINT16, 4, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 22))),
+			NSL("board", SLE_CONDARR_X(PassengerRouteHint, board, SLE_UINT16, 2, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 7, 21))),
+			NSL("board", SLE_CONDARR_X(PassengerRouteHint, board, SLE_UINT16, 4, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 22))),
+			NSL("leave", SLE_CONDARR_X(PassengerRouteHint, leave, SLE_UINT16, 2, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 7, 21))),
+			NSL("leave", SLE_CONDARR_X(PassengerRouteHint, leave, SLE_UINT16, 4, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 22))),
 		};
 		return desc;
 	}
@@ -960,12 +987,92 @@ struct PassengerRouteHandler final : TypedSaveLoadStructHandler<PassengerRouteHa
 	}
 	void Load(Station *st) const override
 	{
-		size_t count = SlGetStructListLength(128);
+		size_t count = SlGetStructListLength(256);
+		const uint max_legs = SlXvIsFeaturePresent(XSLFI_PASSENGER_DESTINATIONS, 22) ? 4 : 2;
 		for (size_t i = 0; i < count; ++i) {
 			PassengerRouteHint hint{};
 			SlObject(&hint, this->GetLoadDescription());
-			if (hint.legs == 0 || hint.legs > 2) SlErrorCorrupt("Invalid passenger itinerary length");
+			if (hint.legs == 0 || hint.legs > 4) SlErrorCorrupt("Invalid passenger itinerary length");
+			if (hint.legs > max_legs) hint.legs = max_legs;
 			st->passenger_routes.emplace(hint.destination, hint);
+		}
+	}
+};
+
+struct SavedPassengerSaleMiss {
+	StationID destination = StationID::Invalid();
+	uint8_t kind = 0;
+	uint64_t tick = 0;
+	PassengerTicket ticket{};
+};
+
+struct PassengerMissHandler final : TypedSaveLoadStructHandler<PassengerMissHandler, Station> {
+	NamedSaveLoadTable GetDescription() const override
+	{
+		static const NamedSaveLoad desc[] = {
+			NSL("destination", SLE_VAR(SavedPassengerSaleMiss, destination, SLE_UINT16)),
+			NSL("kind", SLE_VAR(SavedPassengerSaleMiss, kind, SLE_UINT8)),
+			NSL("tick", SLE_VAR(SavedPassengerSaleMiss, tick, SLE_UINT64)),
+			NSL("rebooking", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.rebooking, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 4))),
+			NSL("quoted_fare", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.quoted_fare, SLE_INT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 9))),
+			NSL("quoted_distance", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.quoted_distance, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 13))),
+			NSL("quoted_pending", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.quoted_pending, SLE_BOOL, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 17))),
+			NSL("quoted_shares", SLE_CONDVARVEC_X(SavedPassengerSaleMiss, ticket.quoted_shares, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 9))),
+			NSL("ticket_train", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.train, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 3))),
+			NSL("ticket_schedule", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.schedule, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 3))),
+			NSL("ticket_call", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.call, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 3))),
+			NSL("bus_via", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.bus_via, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 6))),
+			NSL("ticket_alight", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.alight, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 3))),
+			NSL("ticket_timetable_duration", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.timetable_duration, SLE_INT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 3))),
+			NSL("ticket_untimed", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.untimed, SLE_BOOL, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 3))),
+			NSL("ticket_number", SLE_CONDSSTR_X(SavedPassengerSaleMiss, ticket.number, SLE_STR, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 3))),
+			NSL("ticket_visit", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.visit, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 5))),
+			NSL("ticket_reviewed", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.reviewed, SLE_BOOL, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 5))),
+			NSL("ticket_capacity", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.capacity, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 5))),
+		};
+		return desc;
+	}
+	void Save(Station *st) const override
+	{
+		SlSetStructListLength(st->passenger_misses.size());
+		for (const auto &[key, miss] : st->passenger_misses) {
+			SavedPassengerSaleMiss entry{};
+			entry.destination = key.first;
+			entry.kind = key.second;
+			entry.tick = miss.tick;
+			entry.ticket = miss.ticket;
+			SlObject(&entry, this->GetLoadDescription());
+		}
+	}
+	void Load(Station *st) const override
+	{
+		/* A busy station legitimately holds one miss per (destination, kind) pair, so
+		 * there is no meaningful fixed cap here. UINT32_MAX keeps the plausibility
+		 * check in SlGetStructListLength() that rejects a length exceeding the
+		 * remaining field length, which is what stops a corrupt save from looping. */
+		size_t count = SlGetStructListLength(UINT32_MAX);
+		for (size_t i = 0; i < count; ++i) {
+			SavedPassengerSaleMiss entry{};
+			SlObject(&entry, this->GetLoadDescription());
+			if (entry.kind > 3) SlErrorCorrupt("Invalid passenger sale miss kind");
+			if (static_cast<uint8_t>(entry.ticket.rebooking) > static_cast<uint8_t>(PassengerRebooking::Bus)) {
+				SlErrorCorrupt("Invalid passenger sale miss rebooking state");
+			}
+			if (!entry.ticket.quoted_shares.empty()) {
+				if (entry.ticket.quoted_fare < 0 || entry.ticket.quoted_shares.size() % 2 != 0) {
+					SlErrorCorrupt("Invalid passenger sale miss fare allocation");
+				}
+				uint64_t total = 0;
+				for (size_t j = 1; j < entry.ticket.quoted_shares.size(); j += 2) total += entry.ticket.quoted_shares[j];
+				const uint64_t fare = static_cast<uint64_t>(entry.ticket.quoted_fare);
+				if (total != fare && !(fare == INT32_MAX && total > fare)) {
+					SlErrorCorrupt("Inconsistent passenger sale miss fare allocation");
+				}
+			}
+			PassengerSaleMiss miss;
+			miss.tick = entry.tick;
+			miss.ticket = std::move(entry.ticket);
+			st->passenger_misses.emplace(std::pair{entry.destination, entry.kind}, std::move(miss));
 		}
 	}
 };
@@ -1023,6 +1130,7 @@ static const NamedSaveLoad _station_desc[] = {
 	NSL("bridge_platform_tiles", SLE_CONDVARVEC_X(Station, bridge_platform_tiles, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BRIDGE_PLATFORMS, 3))),
 	NSL("platform_bridge", SLE_CONDVAR_X(Station, platform_bridge, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BRIDGE_PLATFORMS))),
 	NSL("bridge_road_stop_tiles", SLE_CONDVARVEC_X(Station, bridge_road_stop_tiles, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BRIDGE_ROAD_STOP))),
+	NSL("bridge_road_stop_styles", SLE_CONDVARVEC_X(Station, bridge_road_stop_styles, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BRIDGE_ROAD_STOP, 2))),
 	NSL("train_station.tile",                     SLE_VAR(Station, train_station.tile,            SLE_UINT32)),
 	NSL("train_station.w",                        SLE_VAR(Station, train_station.w,               SLE_FILE_U8 | SLE_VAR_U16)),
 	NSL("train_station.h",                        SLE_VAR(Station, train_station.h,               SLE_FILE_U8 | SLE_VAR_U16)),
@@ -1070,7 +1178,9 @@ static const NamedSaveLoad _station_desc[] = {
 	NSL("",                                 SLE_CONDVAR_X(Station, station_cargo_history_cargoes, SLE_FILE_U64 | SLE_VAR_U128, SL_MIN_VERSION,        SL_MAX_VERSION,      SlXvFeatureTest(XSLFTO_AND, XSLFI_STATION_CARGO_HISTORY))),
 	NSLT_STRUCTLIST<StationGoodsStructHandler>("goods"),
 	NSLT_STRUCTLIST<PassengerRouteHandler>("passenger_routes", SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 7)),
+	NSLT_STRUCTLIST<PassengerMissHandler>("passenger_misses", SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 20)),
 	NSL("next_passenger_sale", SLE_CONDVAR_X(Station, next_passenger_sale, SLE_UINT64, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 7))),
+	NSL("passenger_sale_requested", SLE_CONDVAR_X(Station, passenger_sale_requested, SLE_BOOL, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 20))),
 	NSLT_STRUCT<StationCargoHistoryStructHandler>("cargo_history"),
 };
 

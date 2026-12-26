@@ -79,6 +79,7 @@
 #include "viewport_func.h"
 #include "roadveh_transport.h"
 #include "station_base.h"
+#include "station_map.h"
 #include "waypoint_base.h"
 #include "waypoint_func.h"
 #include "town.h"
@@ -149,6 +150,7 @@
 
 #include "train.h"
 #include "underground_rail.h"
+#include "buried_rail_depot.h"
 #include "underground_road.h"
 #include "roadveh.h"
 #include "safeguards.h"
@@ -1747,7 +1749,7 @@ static bool DrawBlueprintPastePreview(const TileInfo *ti)
 	if (dx < 0 || dy < 0 || dx >= preview->width || dy >= preview->height) return false;
 
 	size_t index = static_cast<size_t>(dy) * preview->width + dx;
-	uint8_t overlay = preview->tiles[index];
+	uint16_t overlay = preview->tiles[index];
 
 	/* A blueprint's area is a rectangle but its contents rarely fill it. Tiles
 	 * that receive nothing are left unmarked rather than outlined along with the
@@ -1756,7 +1758,7 @@ static bool DrawBlueprintPastePreview(const TileInfo *ti)
 	if (index < preview->blocked.size() && preview->blocked[index]) {
 		/* This part cannot be built at the current position. */
 		DrawTileSelectionRect(ti, PALETTE_SEL_TILE_RED);
-	} else if (HasBit(overlay, BLUEPRINT_PREVIEW_HIGHLIGHT_BIT)) {
+	} else if (HasBit(overlay, BLUEPRINT_PREVIEW_HIGHLIGHT_BIT) || HasBit(overlay, BLUEPRINT_PREVIEW_DECK_BIT)) {
 		DrawTileSelectionRect(ti, PALETTE_SEL_TILE_BLUE);
 	}
 
@@ -1764,9 +1766,8 @@ static bool DrawBlueprintPastePreview(const TileInfo *ti)
 	static_assert(TRACK_X == HT_DIR_X && TRACK_Y == HT_DIR_Y);
 	static_assert(TRACK_UPPER == HT_DIR_HU && TRACK_LOWER == HT_DIR_HL);
 	static_assert(TRACK_LEFT == HT_DIR_VL && TRACK_RIGHT == HT_DIR_VR);
-	static const HighLightStyle _bp_autorail_type[TRACK_END] = { HT_DIR_X, HT_DIR_Y, HT_DIR_VR, HT_DIR_VL, HT_DIR_HU, HT_DIR_HL };
 	for (Track track : SetTrackBitIterator(static_cast<TrackBits>(GB(overlay, 0, 6)))) {
-		DrawAutorailSelection(ti, _bp_autorail_type[track]);
+		DrawAutorailSelection(ti, static_cast<HighLightStyle>(track), HasBit(overlay >> BLUEPRINT_PREVIEW_PLATFORM_SHIFT, track) ? PALETTE_SEL_TILE_BLUE : (PaletteID)-1);
 	}
 	return false;
 }
@@ -1965,6 +1966,17 @@ static void DrawTileSelection(const TileInfo *ti)
 					/* The blueprint ghost decides for itself which tiles it marks, and says
 					 * so for the ones it leaves alone. */
 					if (DrawBlueprintPastePreview(ti)) break;
+					if ((_thd.place_mode & HT_SPECIAL) && _thd.select_proc == DDSP_REMOVE_RAIL_STATION) {
+						if (IsDiagonalRailStationTile(ti->tile)) {
+							DrawTileSelectionRect(ti, PAL_NONE);
+							for (Track track : SetTrackBitIterator(GetRailStationPlatformBits(ti->tile))) DrawAutorailSelection(ti, static_cast<HighLightStyle>(track));
+							break;
+						}
+						if (!IsRailStationTile(ti->tile)) {
+							DrawTileSelectionRect(ti, PAL_NONE);
+							break;
+						}
+					}
 					if (_thd.bridge_selection == INVALID_TILE) {
 						DrawTileSelectionRect(ti, _thd.square_palette);
 					} else if (IsBridgeAbove(ti->tile) && GetNorthernBridgeEnd(ti->tile) == _thd.bridge_selection) {
@@ -2012,7 +2024,12 @@ static void DrawTileSelection(const TileInfo *ti)
 		case HT_LINE: {
 			HighLightStyle type = GetPartOfAutoLine(ti->x, ti->y, _thd.selstart, _thd.selend, _thd.drawstyle & HT_DIR_MASK);
 			if (type < HT_DIR_END) {
-				DrawAutorailSelection(ti, type);
+				const bool removing_platforms = _thd.select_proc == DDSP_DIAGONAL_STATION && _thd.square_palette == PALETTE_SEL_TILE_RED;
+				if (removing_platforms && !HasBit(GetRailStationPlatformBits(ti->tile), static_cast<Track>(type))) {
+					DrawAutorailSelection(ti, type, PAL_NONE);
+				} else {
+					DrawAutorailSelection(ti, type);
+				}
 			} else if (_thd.dir2 < HT_DIR_END) {
 				type = GetPartOfAutoLine(ti->x, ti->y, _thd.selstart2, _thd.selend2, _thd.dir2);
 				if (type < HT_DIR_END) DrawAutorailSelection(ti, type, PALETTE_SEL_TILE_BLUE);
@@ -3811,7 +3828,8 @@ static inline uint32_t ViewportMapGetColourRoutes(const TileIndex tile, TileType
 			}
 
 		case TileType::Railway: {
-			colour = GetRailTypeInfo(GetRailType(tile))->map_colour;
+			const auto type = IsTileType(tile, TileType::Object) ? GetBuriedPortalRailType(tile) : GetRailType(tile);
+			colour = type == INVALID_RAILTYPE ? PC_BLACK : GetRailTypeInfo(type)->map_colour;
 			break;
 		}
 
@@ -3856,10 +3874,18 @@ static inline void ViewportMapStoreBridgeAboveTile(const Viewport * const vp, co
 	}
 }
 
+/** A PXP mouth is stored as owned land, but it represents rail on the map.
+ * Keep its actual tile type for bridge detection and all simulation code. */
+static TileType ViewportMapTileType(TileIndex tile)
+{
+	const auto type = GetTileType(tile);
+	return type == TileType::Object && _unfinished_portals.contains(tile) ? TileType::Railway : type;
+}
+
 static inline TileIndex ViewportMapGetMostSignificantTileType(const Viewport * const vp, const TileIndex from_tile, TileType * const tile_type)
 {
 	if (vp->zoom <= ZoomLevel::Out32x) {
-		const TileType ttype = GetTileType(from_tile);
+		const TileType ttype = ViewportMapTileType(from_tile);
 		/* Store bridges and tunnels. */
 		if (ttype != TileType::TunnelBridge) {
 			*tile_type = ttype;
@@ -3886,7 +3912,7 @@ static inline TileIndex ViewportMapGetMostSignificantTileType(const Viewport * c
 	TileIndex result = from_tile;
 	uint importance = 0;
 	for (OrthogonalPrefetchTileIterator tile(tile_area); tile != INVALID_TILE; ++tile) {
-		const TileType ttype = GetTileType(tile);
+		const TileType ttype = ViewportMapTileType(tile);
 		const uint tile_importance = _tiletype_importance[ttype];
 		if (tile_importance > importance) {
 			importance = tile_importance;
@@ -3898,7 +3924,7 @@ static inline TileIndex ViewportMapGetMostSignificantTileType(const Viewport * c
 	}
 
 	/* Store bridges and tunnels. */
-	*tile_type = GetTileType(result);
+	*tile_type = ViewportMapTileType(result);
 	if (*tile_type == TileType::TunnelBridge) {
 		if (IsBridge(result)) {
 			ViewportMapStoreBridge(vp, result);
@@ -4082,6 +4108,37 @@ static void ViewportMapDrawSelection(const Viewport * const vp)
 	}
 }
 
+/** Native and individually laid tunnels use the same map palette. */
+static PixelColour ViewportRailTunnelColour(const Viewport *vp, Owner owner, RailType type)
+{
+	if (vp->map_type == VPMT_OWNER && _settings_client.gui.use_owner_colour_for_tunnelbridge && owner < MAX_COMPANIES) {
+		extern LegendAndColour _legend_land_owners[NUM_NO_COMPANY_ENTRIES + MAX_COMPANIES + 1];
+		extern TypedIndexContainer<std::array<uint32_t, MAX_COMPANIES>, CompanyID> _company_to_list_pos;
+		return PixelColour{_darken_colour[_legend_land_owners[_company_to_list_pos[owner]].colour.p]};
+	}
+	if (vp->map_type == VPMT_ROUTES && type != INVALID_RAILTYPE) return GetRailTypeInfo(type)->map_colour;
+	return PC_BLACK;
+}
+
+/** Sample at the same tile origin and phase at every zoom, including
+ * partial viewport redraws. The portals themselves are surface tiles. */
+template <bool is_32bpp>
+static void ViewportMapDrawSpanTile(Viewport *vp, TileIndex tile, int z, PixelColour colour, int w, int h)
+{
+	const uint zoom_mask = (1 << (vp->zoom - ZoomLevel::DrawMap)) - 1;
+	if (((TileX(tile) ^ TileY(tile)) & zoom_mask) != 0) return;
+	const Point pt = RemapCoords(TileX(tile) * TILE_SIZE, TileY(tile) * TILE_SIZE, z);
+	const int x = UnScaleByZoomLower(pt.x - _vdd->dpi.left, _vdd->dpi.zoom);
+	const int y = UnScaleByZoomLower(pt.y - _vdd->dpi.top, _vdd->dpi.zoom);
+	if (!IsInsideMM(x, 0, w) || !IsInsideMM(y, 0, h)) return;
+	const uint idx = (x + _vdd->offset_x) + ((y + _vdd->offset_y) * vp->width);
+	if constexpr (is_32bpp) {
+		reinterpret_cast<uint32_t *>(vp->land_pixel_cache.data())[idx] = COL8TO32(colour);
+	} else {
+		vp->land_pixel_cache[idx] = colour.p;
+	}
+}
+
 template <bool is_32bpp>
 static void ViewportMapDrawBridgeTunnel(Viewport * const vp, const TunnelBridgeToMap * const tbtm, const int z,
 		const bool is_tunnel, const int w, const int h, Blitter * const blitter)
@@ -4094,7 +4151,9 @@ static void ViewportMapDrawBridgeTunnel(Viewport * const vp, const TunnelBridgeT
 	if (o < MAX_COMPANIES && !_legend_land_owners[_company_to_list_pos[o]].show_on_map) return;
 
 	PixelColour colour;
-	if (vp->map_type == VPMT_OWNER && _settings_client.gui.use_owner_colour_for_tunnelbridge && o < MAX_COMPANIES) {
+	if (is_tunnel && IsRailTunnelTile(tile)) {
+		colour = ViewportRailTunnelColour(vp, o, GetRailType(tile));
+	} else if (vp->map_type == VPMT_OWNER && _settings_client.gui.use_owner_colour_for_tunnelbridge && o < MAX_COMPANIES) {
 		colour = _legend_land_owners[_company_to_list_pos[o]].colour;
 		colour = PixelColour{is_tunnel ? _darken_colour[colour.p] : _lighten_colour[colour.p]};
 	} else if (vp->map_type == VPMT_ROUTES && IsTileType(tile, TileType::TunnelBridge)) {
@@ -4131,22 +4190,9 @@ static void ViewportMapDrawBridgeTunnel(Viewport * const vp, const TunnelBridgeT
 	}
 
 	TileIndexDiff delta = TileOffsByDiagDir(GetTunnelBridgeDirection(tile));
-	uint zoom_mask = (1 << (vp->zoom - ZoomLevel::DrawMap)) - 1;
-	for (tile += delta; tile != tbtm->to_tile; tile += delta) { // For each tile
-		if (zoom_mask != 0 && ((TileX(tile) ^ TileY(tile)) & zoom_mask)) continue;
-		const Point pt = RemapCoords(TileX(tile) * TILE_SIZE, TileY(tile) * TILE_SIZE, z);
-		const int x = UnScaleByZoomLower(pt.x - _vdd->dpi.left, _vdd->dpi.zoom);
-		if (IsInsideMM(x, 0, w)) {
-			const int y = UnScaleByZoomLower(pt.y - _vdd->dpi.top, _vdd->dpi.zoom);
-			if (IsInsideMM(y, 0, h)) {
-				uint idx = (x + _vdd->offset_x) + ((y + _vdd->offset_y) * vp->width);
-				if (is_32bpp) {
-					reinterpret_cast<uint32_t *>(vp->land_pixel_cache.data())[idx] = COL8TO32(colour);
-				} else {
-					reinterpret_cast<uint8_t *>(vp->land_pixel_cache.data())[idx] = colour.p;
-				}
-			}
-		}
+
+	for (tile += delta; tile != tbtm->to_tile; tile += delta) {
+		ViewportMapDrawSpanTile<is_32bpp>(vp, tile, z, colour, w, h);
 	}
 }
 
@@ -4191,6 +4237,14 @@ static void ViewportMapDrawUndergroundRail(Viewport *vp, Blitter *blitter, int w
 		if (middle.x < -edge_margin_x || middle.x >= w + edge_margin_x ||
 				middle.y < -edge_margin_y || middle.y >= h + edge_margin_y ||
 				!visible(static_cast<Owner>(rail.owner))) continue;
+		/* Keep continuous track geometry in the cutaway. On the surface
+		 * these rails are tunnel interiors, not an extra solid overlay. */
+		if (!_underground_rail_view) {
+			const auto type = vp->map_type == VPMT_ROUTES ? GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail.label)) : INVALID_RAILTYPE;
+			const auto colour = ViewportRailTunnelColour(vp, static_cast<Owner>(rail.owner), type);
+			ViewportMapDrawSpanTile<is_32bpp>(vp, rail.tile, (rail.level - 1) * int(TILE_HEIGHT), colour, w, h);
+			continue;
+		}
 		auto edge = [&](DiagDirection dir) {
 			const auto offset = TileIndexDiffCByDiagDir(dir);
 			return project(TileX(rail.tile) * TILE_SIZE + (1 + offset.x) * TILE_SIZE / 2,
@@ -4198,7 +4252,21 @@ static void ViewportMapDrawUndergroundRail(Viewport *vp, Blitter *blitter, int w
 		};
 		for (Track track : SetTrackBitIterator(static_cast<TrackBits>(rail.bits))) {
 			const auto td = TrackToTrackdir(track);
-			draw(edge(TrackdirToExitdir(ReverseTrackdir(td))), edge(TrackdirToExitdir(td)));
+			const auto a = TrackdirToExitdir(ReverseTrackdir(td));
+			const auto b = TrackdirToExitdir(td);
+			if (IsDiagonalTrackdir(td) && !IsValidDiagDirection(rail.uphill)) {
+				/* Native cutaway lines run between tile centres. Include only
+				 * the facing mouth at this depth; do not join stacked tracks. */
+				for (const auto dir : {a, b}) {
+					const auto next = TileAddByDiagDir(rail.tile, dir);
+					const auto mouth = GetBuriedRailPortal(next);
+					const bool connected = mouth && mouth->entry_level == rail.level &&
+							TrackdirToExitdir(mouth->direction) == ReverseDiagDir(dir);
+					draw(middle, connected ? centre(next, rail.level) : edge(dir));
+				}
+			} else {
+				draw(edge(a), edge(b));
+			}
 		}
 	}
 
@@ -4214,6 +4282,23 @@ static void ViewportMapDrawUndergroundRail(Viewport *vp, Blitter *blitter, int w
 		 * road tunnels. In the underground view that cache is suppressed, so
 		 * include native road tunnels here just like rail ones. */
 		if (!visible(GetTileOwner(north)) || (!_underground_rail_view && !IsRailTunnelTile(north))) continue;
+		if (!_underground_rail_view) {
+			const auto colour = ViewportRailTunnelColour(vp, GetTileOwner(north), GetRailType(north));
+			auto interior = [&](TileIndex tile, int level) {
+				if (tile != north && tile != south) ViewportMapDrawSpanTile<is_32bpp>(vp, tile, (level - 1) * int(TILE_HEIGHT), colour, w, h);
+			};
+			if (tunnel->laid_route.empty()) {
+				UndergroundAlignment(north, south).Walk([&](TileIndex tile) {
+					interior(tile, tunnel->height);
+					return true;
+				});
+			} else {
+				for (size_t i = 0; i < tunnel->laid_route.size(); ++i) {
+					interior(tunnel->laid_route[i], tunnel->route_levels.empty() ? tunnel->height : tunnel->route_levels[i]);
+				}
+			}
+			continue;
+		}
 		Point from = centre(north, tunnel->height);
 		if (tunnel->laid_route.empty()) {
 			const UndergroundAlignment alignment(north, south);
@@ -4230,15 +4315,15 @@ static void ViewportMapDrawUndergroundRail(Viewport *vp, Blitter *blitter, int w
 				const int level = tunnel->route_levels.empty() ? tunnel->height : tunnel->route_levels[i];
 				const auto to = project((TileX(previous) + TileX(tile) + 1) * TILE_SIZE / 2,
 						(TileY(previous) + TileY(tile) + 1) * TILE_SIZE / 2, level);
-				if (!_underground_rail_view || level == _rail_slice_level || previous_level == _rail_slice_level) draw(from, to);
+				if (level == _rail_slice_level || previous_level == _rail_slice_level) draw(from, to);
 				from = to;
 				previous = tile;
 				previous_level = level;
 			}
 			const auto last_edge = project((TileX(previous) + TileX(south) + 1) * TILE_SIZE / 2,
 					(TileY(previous) + TileY(south) + 1) * TILE_SIZE / 2, tunnel->height);
-			if (!_underground_rail_view || previous_level == _rail_slice_level || tunnel->height == _rail_slice_level) draw(from, last_edge);
-			if (!_underground_rail_view || tunnel->height == _rail_slice_level) draw(last_edge, centre(south, tunnel->height));
+			if (previous_level == _rail_slice_level || tunnel->height == _rail_slice_level) draw(from, last_edge);
+			if (tunnel->height == _rail_slice_level) draw(last_edge, centre(south, tunnel->height));
 		}
 	}
 }
@@ -5516,7 +5601,20 @@ struct ClientRoute {
 };
 
 /* Set on the game thread, read by the drawing thread; the shared pointer keeps a drawn route alive. */
-static std::atomic<std::shared_ptr<const ClientRoute>> _vp_client_route{nullptr};
+static std::mutex _vp_client_route_lock;
+static std::shared_ptr<const ClientRoute> _vp_client_route;
+
+static std::shared_ptr<const ClientRoute> GetViewportClientRoute()
+{
+	std::lock_guard<std::mutex> lock(_vp_client_route_lock);
+	return _vp_client_route;
+}
+
+static void StoreViewportClientRoute(std::shared_ptr<const ClientRoute> route)
+{
+	std::lock_guard<std::mutex> lock(_vp_client_route_lock);
+	_vp_client_route = std::move(route);
+}
 
 /** Pixel width and height of a label box, in the unscaled coordinates the vehicle route steps use. */
 static Point GetClientRouteLabelSize(const ClientRouteLabel &label)
@@ -5582,7 +5680,7 @@ static void DrawClientRouteLabel(const Viewport * const vp, ViewportDrawerDynami
 /** Draw the stops as ViewportRouteOverlay::DrawVehicleRoutePath() draws a vehicle's orders. */
 static void ViewportDrawClientRoute(const Viewport *vp, ViewportDrawerDynamic *vdd)
 {
-	std::shared_ptr<const ClientRoute> route = _vp_client_route.load(std::memory_order_acquire);
+	std::shared_ptr<const ClientRoute> route = GetViewportClientRoute();
 	if (route == nullptr) return;
 
 	DrawPixelInfo dpi_for_text = vdd->MakeDPIForText();
@@ -5613,7 +5711,7 @@ static void ViewportDrawClientRoute(const Viewport *vp, ViewportDrawerDynamic *v
 
 static void ViewportDrawClientRouteLabels(const Viewport * const vp)
 {
-	std::shared_ptr<const ClientRoute> route = _vp_client_route.load(std::memory_order_acquire);
+	std::shared_ptr<const ClientRoute> route = GetViewportClientRoute();
 	if (route == nullptr) return;
 	for (const auto &label : route->labels) DrawClientRouteLabel(vp, _vdd.get(), label);
 }
@@ -5656,13 +5754,13 @@ void SetViewportClientRoute(const std::vector<StationID> &stations, const std::v
 		const auto found = label_colours.find(stations[i]);
 		route->lines.push_back({from, to, found != label_colours.end() ? found->second : colour});
 	}
-	_vp_client_route.store(std::move(route), std::memory_order_release);
+	StoreViewportClientRoute(std::move(route));
 }
 
 /** Remove the route set by SetViewportClientRoute(). */
 void RemoveViewportClientRoute()
 {
-	_vp_client_route.exchange(nullptr);
+	StoreViewportClientRoute(nullptr);
 	MarkWholeScreenDirty();
 }
 
@@ -6059,15 +6157,24 @@ static bool CheckClickOnLandscape(const Viewport *vp, int x, int y)
 		}
 		if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
 			const auto rail = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+			if (rail != _buried_tracks.end() && rail->second.IsDepot()) {
+				const auto *depot = GetBuriedRailDepot(tile, rail->second.level);
+				if (depot != nullptr && !_ctrl_pressed) ShowBuriedDepotWindow(*depot);
+				return true;
+			}
 			if (rail != _buried_tracks.end() && rail->second.facility != UINT16_MAX) {
 				const StationID id{rail->second.facility};
-				if (rail->second.IsMaintenanceDepot()) ShowBuriedDepotStockWindow(id);
-				else if (Waypoint::IsValidID(id)) ShowWaypointWindow(Waypoint::Get(id));
+				if (Waypoint::IsValidID(id)) ShowWaypointWindow(Waypoint::Get(id));
 				else ShowStationViewWindow(id);
 				return true;
 			}
 			/* Same handling for a buried road stop. */
 			const auto road = FindBuriedRoadTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+			if (road != _buried_roads.end() && road->second.IsDepot()) {
+				const auto *depot = FindBuriedRoadDepot(tile, road->second.level);
+				if (depot != nullptr && !_ctrl_pressed) ShowBuriedDepotWindow(*depot);
+				return true;
+			}
 			if (road != _buried_roads.end() && road->second.stop_kind != 0 && road->second.facility != UINT16_MAX) {
 				ShowStationViewWindow(StationID{road->second.facility});
 				return true;
@@ -7293,12 +7400,41 @@ static HighLightStyle CalcPolyrailDrawstyle(Point pt, bool dragging)
 	return ret;
 }
 
+/** Project the cursor onto the selected platform track, retaining its offset in a two-track tile. */
+void VpSelectDiagonalStationTiles(int x, int y, Track track)
+{
+	if (x == -1) {
+		_thd.selend.x = -1;
+		return;
+	}
+
+	const TileIndex start = TileVirtXY(_thd.selstart.x, _thd.selstart.y);
+	const bool horizontal = (TrackToTrackBits(track) & TRACK_BIT_HORZ) != TRACK_BIT_NONE;
+	auto longitudinal = [horizontal](int wx, int wy) { return horizontal ? wy - wx : wx + wy; };
+	const int origin = longitudinal(TileX(start) * TILE_SIZE + TILE_SIZE / 2, TileY(start) * TILE_SIZE + TILE_SIZE / 2);
+	const int delta = longitudinal(x, y) - origin;
+	RailPlatformPosition p{start, TrackToTrackdir(track)};
+	const Direction positive = horizontal ? Direction::E : Direction::S;
+	if ((delta < 0) == (TrackdirToDirection(p.td) == positive)) p = p.Reverse();
+	int steps = (std::abs(delta) + TILE_SIZE / 2) / TILE_SIZE;
+	if (_thd.sizelimit > 0) steps = std::min(steps, 2 * (_thd.sizelimit - 1));
+	for (int i = 0; i < steps; ++i) {
+		const auto next = p.Next();
+		if (!IsValidTile(next.tile)) break;
+		p = next;
+	}
+	_thd.selend = {static_cast<int>(TileX(p.tile) * TILE_SIZE), static_cast<int>(TileY(p.tile) * TILE_SIZE)};
+	_thd.dir2 = HT_DIR_END;
+	_thd.next_drawstyle = HT_LINE | static_cast<HighLightStyle>(track);
+	const int pieces = DistanceManhattan(start, p.tile) + 1;
+	ShowMeasurementTooltips(GetEncodedString(STR_MEASURE_PLATFORM_LENGTH, pieces * 5, 1));
+}
+
 /**
- * Selects tiles while dragging
- * @param x X coordinate of end of selection
- * @param y Y coordinate of end of selection
- * @param method modifies the way tiles are selected. Possible
- * methods are VPM_* in viewport.h
+ * Selects tiles while dragging.
+ * @param x X coordinate of end of selection.
+ * @param y Y coordinate of end of selection.
+ * @param method Selection method (VPM_*).
  */
 void VpSelectTilesWithMethod(int x, int y, ViewportPlaceMethod method)
 {
@@ -7522,7 +7658,7 @@ EventState VpHandlePlaceSizingDrag()
 	HighLightStyle others = _thd.place_mode & ~(HT_DRAG_MASK | HT_DIR_MASK);
 	if ((_thd.next_drawstyle & HT_DRAG_MASK) == HT_RECT) {
 		_thd.place_mode = HT_RECT | others;
-	} else if (_thd.select_method & VPM_SIGNALDIRS) {
+	} else if ((_thd.select_method & VPM_SIGNALDIRS) || _thd.select_proc == DDSP_DIAGONAL_STATION) {
 		_thd.place_mode = HT_RECT | others;
 	} else if (_thd.select_method & VPM_RAILDIRS) {
 		_thd.place_mode = (_thd.select_method & ~VPM_RAILDIRS ? _thd.next_drawstyle : HT_RAIL) | others;

@@ -21,6 +21,36 @@ struct NetworkSyncRecord {
 extern jgr::ring_buffer<NetworkSyncRecord> _network_sync_records;
 extern jgr::ring_buffer<uint> _network_sync_record_counts;
 extern bool _record_sync_records;
+/** Frames retained by a client for desync reporting; must be <= the server's window. */
+inline constexpr size_t SYNC_CLIENT_HISTORY_FRAMES = 1024;
+/** Frames retained by the server so it can compare all records sent by a client. */
+inline constexpr size_t SYNC_SERVER_HISTORY_FRAMES = 2048;
+/** Sync checks missed because the client had not reached the announced sync frame yet. */
+extern uint32_t _network_sync_missed_checks;
+
+/** Bytes needed to encode one sync-history frame (its record count plus its records). */
+inline size_t SyncHistoryFrameBytes(uint32_t record_count)
+{
+	return sizeof(uint32_t) + static_cast<size_t>(record_count) * (2 * sizeof(uint32_t) + sizeof(uint64_t));
+}
+
+/**
+ * Number of newest frames of the sync history that fit into \a max_bytes.
+ * The ClientDesyncSyncData packet has a uint32 frame count followed by, for each
+ * frame, a uint32 record count and its records; the oldest frames are dropped first.
+ */
+inline size_t SyncHistoryFramesThatFit(const jgr::ring_buffer<uint> &record_counts, size_t max_bytes)
+{
+	size_t frames = 0;
+	size_t used = 0;
+	for (size_t i = record_counts.size(); i > 0; --i) {
+		const size_t frame_bytes = SyncHistoryFrameBytes(record_counts[i - 1]);
+		if (used + frame_bytes > max_bytes) break;
+		used += frame_bytes;
+		++frames;
+	}
+	return frames;
+}
 
 enum NetworkSyncRecordEvents : uint32_t {
 	NSRE_BEGIN,
