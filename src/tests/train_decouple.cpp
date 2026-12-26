@@ -4329,23 +4329,23 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 	auto at = [](uint x) { return TileXY(x, 24); };
 	REQUIRE(Object::GetNumItems() == 0);
 	auto clear_objects = scope_guard([] { _object_pool.CleanPool(); });
-	auto crossing = [&](uint start) {
-		for (uint x : {start, start + 4}) {
+	auto crossing = [&](uint start, uint length = 4) {
+		for (uint x : {start, start + length}) {
 			const auto *object = Object::Create(OBJECT_OWNED_LAND, nullptr, TileArea(at(x), 1, 1), CalTime::Date{0}, 0);
 			MakeObject(at(x), _current_company, object->index, WaterClass::Invalid, 0);
 			_unfinished_portals.emplace(at(x), label);
 		}
-		for (uint x = start + 1; x <= start + 4; ++x) {
+		for (uint x = start + 1; x <= start + length; ++x) {
 			SetTileHeight(at(x), 1);
 			SetTileHeight(TileXY(x, 25), 1);
 		}
-		for (uint x = start + 1; x < start + 4; ++x) {
+		for (uint x = start + 1; x < start + length; ++x) {
 			_buried_tracks.emplace(std::pair{0, at(x)}, BuriedTrack{at(x), 0, label, TRACK_BIT_X, _current_company.base()});
 		}
 	};
-	enum class Request { Station, Free, Safe, FreeToEnd, SafeToEnd, AtEntry, ToEntry, NearSignal, InsideSignal, OrderedSignal, ContinueInside, ExitStart, ExitStop, ExitLink, SavedLink, Sighting };
+	enum class Request { Station, Free, Safe, FreeToEnd, SafeToEnd, AtEntry, ToEntry, NearSignal, InsideSignal, OrderedSignal, ContinueInside, ExitStart, ExitStop, ExitLink, SavedLink, Sighting, ShortBlocks };
 	const auto request = GENERATE(Request::Station, Request::Free, Request::Safe, Request::FreeToEnd, Request::SafeToEnd, Request::AtEntry, Request::ToEntry, Request::NearSignal, Request::InsideSignal, Request::OrderedSignal, Request::ContinueInside,
-			Request::ExitStart, Request::ExitStop, Request::ExitLink, Request::SavedLink, Request::Sighting);
+			Request::ExitStart, Request::ExitStop, Request::ExitLink, Request::SavedLink, Request::Sighting, Request::ShortBlocks);
 	const uint origin = request == Request::AtEntry ? 13 : 11;
 	Place(slow, origin, 24);
 	slow->gcache.cached_weight = 100;
@@ -4374,6 +4374,75 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 		slow->current_order.MakeGoToStation(target->index);
 		slow->dest_tile = target->xy;
 	};
+	if (request == Request::ShortBlocks) {
+		/* Passing the same signal on either layer should protect the braking
+		 * distance beyond the first unseen head, up to actual authority. */
+		const bool buried = GENERATE(false, true);
+		const uint8_t decel = GENERATE(40, 100);
+		const bool occupied = GENERATE(false, true);
+		const bool limited = GENERATE(false, true);
+		CAPTURE(buried, decel, occupied, limited);
+		AutoRestoreBackup expert(_settings_game.vehicle.realistic_braking_aspect_limited, static_cast<uint8_t>(limited ? TRBALM_ON : TRBALM_OFF));
+		AutoRestoreBackup<uint8_t> aspects(_extra_aspects, 2);
+		AutoRestoreBackup<uint8_t> distance(_default_signal_style_lookahead_extra_aspects, 2);
+		AutoRestoreBackup<uint8_t> backoff(_settings_game.pf.path_backoff_interval, 20);
+		AutoRestoreBackup<bool> headless(_network_dedicated, true);
+		signal_at(12);
+		SetSignalStateByTrackdir(at(12), TRACKDIR_X_SW, SignalState::Green);
+		if (buried) {
+			crossing(14, 11);
+			std::vector<UndergroundRouteStep> route;
+			for (uint x = 14; x <= 25; ++x) route.push_back({at(x), TRACKDIR_X_SW, 0, 0});
+			for (uint x = 15; x <= 24; ++x) _buried_tracks.at({0, at(x)}).signals = TrackdirToTrackdirBits(TRACKDIR_X_SW);
+			REQUIRE(_underground_reservations.Restore(slow->index, route, 0, 1));
+			if (occupied) REQUIRE(_underground_reservations.Restore(fast->index, {{at(18), TRACKDIR_X_SW, 0, 0}}, 0));
+		} else {
+			for (uint x = 15; x <= 24; ++x) signal_at(x);
+			REQUIRE(TryReserveRailTrack(at(14), TRACK_X));
+			if (occupied) {
+				Place(medium, 18, 24);
+				REQUIRE(TryReserveRailTrack(at(18), TRACK_X));
+			}
+		}
+		signal_at(26);
+		for (uint x : {12U, 13U}) REQUIRE(TryReserveRailTrack(at(x), TRACK_X));
+		slow->current_order.Free();
+		slow->tick_counter = 5;
+		slow->x_pos = 12 * TILE_SIZE - 1;
+		slow->cur_speed = slow->vcache.cached_max_speed = slow->gcache.cached_max_track_speed = 80;
+		slow->tcache.cached_deceleration = slow->tcache.cached_uncapped_decel = decel;
+		FillTrainReservationLookAhead(slow);
+		REQUIRE(slow->lookahead);
+		REQUIRE(TrainController(slow, nullptr, false));
+		REQUIRE(slow->tile == at(12));
+		const uint end = limited ? 15 : occupied && decel == 40 ? 16 : decel == 40 ? 19 : 16;
+		if (buried) {
+			const auto &claims = _underground_reservations.Claims();
+			REQUIRE(claims.contains(slow->index));
+			CHECK(claims.at(slow->index).end == end - 13);
+			if (occupied) CHECK(claims.at(fast->index).end == 1);
+		} else {
+			for (uint x = 15; x <= 24; ++x) {
+				CAPTURE(x);
+				CHECK(HasReservedTracks(at(x), TRACK_BIT_X) == (x <= end || (occupied && x == 18)));
+			}
+			if (occupied) CHECK(GetTrainForReservation(at(18), TRACK_X) == medium);
+		}
+		/* An intervening periodic retry cannot borrow another aspect before
+		 * the next signal comes into sight. Neither track has moved a tile. */
+		if (limited && !occupied && decel == 40) {
+			slow->tick_counter = 16;
+			REQUIRE(slow->Tick());
+			REQUIRE(slow->tile == at(12));
+			if (buried) {
+				CHECK(_underground_reservations.Claims().at(slow->index).end == end - 13);
+			} else {
+				CHECK_FALSE(HasReservedTracks(at(end + 1), TRACK_BIT_X));
+			}
+		}
+		CHECK_FALSE(HasReservedTracks(at(26), TRACK_BIT_X));
+		return;
+	}
 	if (request == Request::Sighting) {
 		/* The head on the first tile inside the entrance becomes visible
 		 * before the train itself changes layers. The next real signal is
@@ -9737,6 +9806,61 @@ TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried train held at its last rese
 	/* A retry on the native cadence finds the same hold and keeps the flag. */
 	for (int i = 0; i < _settings_game.pf.path_backoff_interval + 2; ++i) REQUIRE(moving->Tick());
 	CHECK(moving->flags.Test(VehicleRailFlag::Stuck) == stuck);
+}
+
+TEST_CASE_METHOD(BuriedTrainMovementFixture, "PBS - renew several short blocks at an interior signal", "[buried-short-blocks]")
+{
+	/* Start just before a visible indication. Several short blocks are
+	 * already held. A scheduled backoff must not be needed for this pass. */
+	enum class Guard { Clear, Occupied, Program, ShortAspect, Limited, LongAspect };
+	const auto guard = GENERATE(Guard::Clear, Guard::Occupied, Guard::Program, Guard::ShortAspect, Guard::Limited, Guard::LongAspect);
+	CAPTURE(guard);
+	const bool limited = guard == Guard::ShortAspect || guard == Guard::Limited || guard == Guard::LongAspect;
+	AutoRestoreBackup expert(_settings_game.vehicle.realistic_braking_aspect_limited, static_cast<uint8_t>(limited ? TRBALM_ON : TRBALM_OFF));
+	AutoRestoreBackup<uint8_t> aspects(_extra_aspects, guard == Guard::LongAspect ? 5 : 2);
+	AutoRestoreBackup<uint8_t> distance(_default_signal_style_lookahead_extra_aspects, guard == Guard::ShortAspect ? 0 : _extra_aspects);
+	AutoRestoreBackup<uint8_t> backoff(_settings_game.pf.path_backoff_interval, 20);
+	const auto here = PlaceBuried(moving, 24, TILE_SIZE - 1);
+	const auto label = _buried_tracks.at({level, here}).label;
+	std::vector<UndergroundRouteStep> route{{here, TRACKDIR_X_SW, level, level}};
+	for (uint i = 25; i <= 35; ++i) {
+		const auto tile = TileXY(i, 10);
+		auto &rail = _buried_tracks.emplace(std::pair{int(level), tile}, BuriedTrack{tile, level, label, TRACK_BIT_X, _current_company.base()}).first->second;
+		rail.signals = TrackdirToTrackdirBits(TRACKDIR_X_SW);
+		route.push_back({tile, TRACKDIR_X_SW, level, level});
+	}
+	REQUIRE(_underground_reservations.ReleaseThrough(moving->index, 1));
+	REQUIRE(_underground_reservations.Restore(moving->index, route, 0, 4));
+	if (guard == Guard::Occupied) PlaceBuried(waiting, 30, TILE_SIZE - 1);
+	const auto gate = TileXY(29, 10);
+	auto &program_id = _buried_tracks.at({level, gate}).signal_programs[TRACK_X];
+	auto *program = guard == Guard::Program ? TraceRestrictProgram::Create() : nullptr;
+	if (program != nullptr) {
+		program_id = program->index.base() + 1;
+		program->IncrementRefCount({MakeTraceRestrictRefId(gate, TRACK_X), level});
+	}
+	auto cleanup = scope_guard([&] {
+		if (program == nullptr) return;
+		program_id = 0;
+		program->DecrementRefCount({MakeTraceRestrictRefId(gate, TRACK_X), level});
+	});
+	moving->current_order.Free();
+	moving->tcache.cached_tflags |= TCF_RL_BRAKING;
+	moving->cur_speed = moving->vcache.cached_max_speed = moving->gcache.cached_max_track_speed = 80;
+	moving->tcache.cached_deceleration = moving->tcache.cached_uncapped_decel = 40;
+	moving->tick_counter = 5;
+	REQUIRE(TrainController(moving, nullptr, false));
+	REQUIRE(moving->x_pos == 25 * TILE_SIZE);
+	const auto &claims = _underground_reservations.Claims();
+	const auto &claim = claims.at(moving->index);
+	/* Braking at 80 with deceleration 40 requires five tiles from the
+	 * first unseen indication at 27, if the aspect and the route permit. */
+	uint last = 31;
+	if (guard == Guard::ShortAspect) last = 27;
+	if (guard == Guard::Limited || guard == Guard::Occupied || guard == Guard::Program) last = 28;
+	CHECK(TileX(claim.route.at(claim.end - 1).tile) == last);
+	if (guard == Guard::Occupied) CHECK(claims.at(waiting->index).end == 1);
+	if (guard == Guard::Program) CHECK(program_id == program->index.base() + 1);
 }
 
 TEST_CASE_METHOD(BuriedTrainMovementFixture, "PBS - an unassigned train brakes and retries at a real underground signal", "[underground-movement][buried-retry]")
