@@ -39,6 +39,36 @@ static YapfRailRoute YapfBuildRailRoute(const Train *v, Tpf &pf, bool found, uin
 static Trackdir YapfChooseNativeRailRoute(const Train *v, TileIndex tile, DiagDirection enterdir, TrackBits tracks,
 		bool &path_found, bool reserve_track, PBSTileInfo *target, TileIndex *dest);
 
+/** A save from before the continuous-reservation fix may retain two booked
+ * crossings while the native link between them was rolled back. Reuse only
+ * the exact, signal-free final crossing from the preceding unjoined outlet.
+ * Native PBS still has to reserve every intervening rail and check the stop. */
+static bool CanRejoinBookedCrossing(const Train *train, TileIndex origin, const std::vector<UndergroundRouteStep> &route)
+{
+	const auto &ahead = train->lookahead;
+	if (!ahead || !ahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach) ||
+			ahead->reservation_end_tile != origin || route.empty()) return false;
+	const auto &claims = _underground_reservations.Claims();
+	const auto it = claims.find(train->index);
+	if (it == claims.end()) return false;
+	const auto &path = it->second;
+	if (path.end != path.route.size() || path.first + route.size() >= path.end ||
+			!IsBuriedPortalExit(route.back()) || path.HasJoinedExit(route.back().tile) || path.HasJoinedExit(origin)) return false;
+
+	const size_t start = path.end - route.size();
+	const auto &previous = path.route[start - 1];
+	if (!IsBuriedPortalExit(previous) || previous.tile != origin || previous.direction != ahead->reservation_end_trackdir) return false;
+	for (size_t i = 0; i < route.size(); ++i) {
+		const auto &step = route[i];
+		const auto &held = path.route[start + i];
+		if (step.tile != held.tile || step.direction != held.direction ||
+				step.entry_level != held.entry_level || step.exit_level != held.exit_level) return false;
+		const auto rail = FindBuriedTile(std::min(step.entry_level, step.exit_level), step.tile);
+		if (rail != _buried_tracks.end() && HasBit(rail->second.signals, step.direction)) return false;
+	}
+	return true;
+}
+
 template <typename Tpf> void DumpState(Tpf &pf1, Tpf &pf2)
 {
 	DumpTarget dmp1, dmp2;
@@ -443,10 +473,20 @@ public:
 					train->lookahead->reservation_end_tile == origin && claim->second.route.back().tile == origin &&
 					train->lookahead->reservation_end_trackdir == claim->second.route.back().direction &&
 					!claim->second.HasJoinedExit(origin);
-			const bool following = fully_booked && (!first || at_entry || from_exit) && std::none_of(
+			/* ExtendTrainReservation may have reserved a prefix after the last
+			 * signal. Prove both the joined outlet up to that signal and the
+			 * directed native reservation from there to this search's origin. */
+			const auto from_joined_exit = [&]() {
+				if (!BuriedReservationReachesLookAhead(train, claim->second.route.back().tile)) return false;
+				const Node *root = node;
+				while (root->parent != nullptr) root = root->parent;
+				const auto end = FollowTrainReservation(train, nullptr, FollowTrainReservationFlag::OkayUnused);
+				return end.tile == origin && end.trackdir == root->GetLastTrackdir();
+			};
+			const bool following = fully_booked && (!first || at_entry || from_exit || from_joined_exit()) && std::none_of(
 					claim->second.route.begin() + claim->second.first, claim->second.route.end(),
 					[&](const auto &step) { return step.tile == node->underground_entrance && IsBuriedPortal(step) && !IsBuriedPortalExit(step); });
-			const bool same_exit = first && fully_booked && at_entry && claim->second.route.back().tile == node->underground_exit;
+			const bool same_exit = first && fully_booked && claim->second.route.back().tile == node->underground_exit;
 			if (claim != _underground_reservations.Claims().end() && !following && !same_exit) {
 				return false;
 			} else {
@@ -458,7 +498,10 @@ public:
 				const auto network = FindUndergroundConnectionsWithSignals(node->underground_entrance, node->underground_exit, &route, train, previous);
 				if (!network.exits.contains(node->underground_exit) || route.size() + 2 != node->underground_distance) return false;
 				AddUndergroundPortalSteps(route, node->underground_entrance, node->underground_exit);
-				if (same_exit) {
+				if (same_exit && !at_entry) {
+					if (unsafe_pos || !CanRejoinBookedCrossing(train, origin, route) ||
+							!IsSafeWaitingPosition(train, route.back().tile, route.back().direction, false, !TrackFollower::Allow90degTurns())) return false;
+				} else if (same_exit) {
 					const auto &path = claim->second;
 					if (route.size() > path.end - path.first || !std::equal(route.rbegin(), route.rend(), path.route.rbegin(),
 							[](const auto &a, const auto &b) { return a.tile == b.tile && a.direction == b.direction &&
@@ -869,12 +912,19 @@ static void ExpandUndergroundRailEdges(Tpf &pf, typename Tpf::Node &old_node, bo
 		 * beyond it is occupied. Compete in the same nearest-safe search
 		 * without entering that surface rail or reserving during search. */
 		const auto signal = exit_signals.find(exit);
-		if (Tpf::TrackFollower::DoTrackMasking() && signal != exit_signals.end() && signal->second != previous) {
+		/* The next PBS signal may stand on the very first surface rail.
+		 * The safe position then belongs to this edge too. Searching past
+		 * that signal would make a free block depend on the one beyond it. */
+		if (Tpf::TrackFollower::DoTrackMasking() && ((signal != exit_signals.end() && signal->second != previous) ||
+				IsSafeWaitingPosition(v, exit, out_td, false, !Tpf::TrackFollower::Allow90degTurns()))) {
 			std::vector<UndergroundRouteStep> route;
 			const auto path = FindUndergroundConnectionsWithSignals(entrance, exit, &route, v, previous);
 			if (!path.exits.contains(exit) || route.size() + 1 != distance) continue;
 			AddUndergroundPortalSteps(route, entrance, exit);
-			const auto end = _underground_reservations.ProbeSignalEnd(*v, route);
+			auto end = _underground_reservations.ProbeSignalEnd(*v, route);
+			if (!end && v->lookahead && CanRejoinBookedCrossing(v, v->lookahead->reservation_end_tile, route) &&
+					IsSafeWaitingPosition(v, exit, out_td, false, !Tpf::TrackFollower::Allow90degTurns()) &&
+					IsWaitingPositionFree(v, exit, out_td, !Tpf::TrackFollower::Allow90degTurns())) end = route.size();
 			if (!end) continue;
 			if (*end != 0) {
 				onward.new_tile = exit;

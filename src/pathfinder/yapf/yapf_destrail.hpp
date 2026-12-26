@@ -99,6 +99,14 @@ public:
 	/** @copydoc CYapfBaseT::PfDetectDestinationFunc */
 	inline bool PfDetectDestination(Node &n)
 	{
+		/* The outlet is a temporary origin for a request beyond an
+		 * existing block. A signal on the next tile makes the origin a
+		 * safe place to wait, but accepting it reserves no new track. */
+		if (n.parent == nullptr) {
+			const auto &ahead = Yapf().GetVehicle()->lookahead;
+			if (ahead && ahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach) &&
+					ahead->reservation_end_tile == n.GetLastTile() && ahead->reservation_end_trackdir == n.GetLastTrackdir()) return false;
+		}
 		return n.underground_signal_end != 0 || this->PfDetectDestination(n.GetLastTile(), n.GetLastTrackdir());
 	}
 
