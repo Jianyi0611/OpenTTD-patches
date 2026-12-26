@@ -70,6 +70,8 @@
 #include "../terraform_cmd.h"
 #include "../town.h"
 #include "../depot_base.h"
+#include "../object_base.h"
+#include "../object_map.h"
 #include "../external_city.h"
 #include "../external_city_cmd.h"
 #include "../industrytype.h"
@@ -4107,10 +4109,12 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 	AutoRestoreBackup rail_label(const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL);
 	const auto label = FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL);
 	auto at = [](uint x) { return TileXY(x, 24); };
+	REQUIRE(Object::GetNumItems() == 0);
+	auto clear_objects = scope_guard([] { _object_pool.CleanPool(); });
 	auto crossing = [&](uint start) {
 		for (uint x : {start, start + 4}) {
-			SetTileType(at(x), TileType::Object);
-			SetTileOwner(at(x), _current_company);
+			const auto *object = Object::Create(OBJECT_OWNED_LAND, nullptr, TileArea(at(x), 1, 1), CalTime::Date{0}, 0);
+			MakeObject(at(x), _current_company, object->index, WaterClass::Invalid, 0);
 			_unfinished_portals.emplace(at(x), label);
 		}
 		for (uint x = start + 1; x <= start + 4; ++x) {
@@ -4121,11 +4125,141 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 			_buried_tracks.emplace(std::pair{0, at(x)}, BuriedTrack{at(x), 0, label, TRACK_BIT_X, _current_company.base()});
 		}
 	};
-	Place(slow, 11, 24);
+	enum class Request { Station, Free, Safe, FreeToEnd, SafeToEnd, AtEntry, ToEntry, NearSignal, InsideSignal, ContinueInside };
+	const auto request = GENERATE(Request::Station, Request::Free, Request::Safe, Request::FreeToEnd, Request::SafeToEnd, Request::AtEntry, Request::ToEntry, Request::NearSignal, Request::InsideSignal, Request::ContinueInside);
+	const uint origin = request == Request::AtEntry ? 13 : 11;
+	Place(slow, origin, 24);
+	slow->gcache.cached_weight = 100;
+	slow->tcache.cached_deceleration = 4;
+	slow->tcache.cached_uncapped_decel = 4;
 	slow->cur_speed = 0;
 	slow->tcache.cached_tflags |= TCF_RL_BRAKING;
 	for (uint x = 11; x <= 56; ++x) MakeRailNormal(at(x), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
-	REQUIRE(TryReserveRailTrack(at(11), TRACK_X));
+	REQUIRE(TryReserveRailTrack(at(origin), TRACK_X));
+	if (request == Request::ToEntry) {
+		REQUIRE(TryReserveRailTrack(at(12), TRACK_X));
+		REQUIRE(TryReserveRailTrack(at(13), TRACK_X));
+	}
+	auto signal_at = [&](uint x) {
+		SB(_m[at(x)].m5, 6, 2, to_underlying(RailTileType::Signals));
+		SetPresentSignals(at(x), SignalAlongTrackdir(TRACKDIR_X_SW));
+		SetSignalType(at(x), TRACK_X, SignalType::Path);
+	};
+	if (request == Request::ContinueInside) {
+		/* The next block extends across an unmarked outlet and possibly
+		 * another crossing. There is nowhere to wait between them. */
+		const bool following = GENERATE(false, true);
+		const uint signal = GENERATE(19U, 20U, 36U);
+		const uint blocked = signal == 36 ? GENERATE(19U, 32U, 36U) : signal;
+		CAPTURE(following, signal, blocked);
+		crossing(14);
+		if (following) crossing(25);
+		_buried_tracks.at({0, at(17)}).signals = TrackdirToTrackdirBits(TRACKDIR_X_SW);
+		signal_at(signal);
+		REQUIRE(TryReserveRailTrack(at(blocked), TRACK_X));
+		REQUIRE(slow->current_order.IsType(OT_NOTHING));
+		REQUIRE(YapfTrainFindNearestSafeTile(slow, at(origin), TRACKDIR_X_SW, false));
+		FillTrainReservationLookAhead(slow);
+		const auto &claim = _underground_reservations.Claims().at(slow->index);
+		REQUIRE(claim.route[claim.end - 1].tile == at(16));
+		CHECK_FALSE(_underground_reservations.ExtendAtSignal(slow->index));
+		CHECK(claim.route[claim.end - 1].tile == at(16));
+		CHECK(claim.route.size() == 5);
+		CHECK_FALSE(claim.HasJoinedExit(at(18)));
+		for (uint x = 19; x <= 36; ++x) {
+			if (IsPlainRailTile(at(x))) CHECK(HasReservedTracks(at(x), TRACK_BIT_X) == (x == blocked));
+		}
+		UnreserveRailTrack(at(blocked), TRACK_X);
+		REQUIRE(_underground_reservations.ExtendAtSignal(slow->index));
+		if (signal > 19) {
+			/* A preceding train can clear after the last sighting event.
+			 * Appending the interior signal must schedule its own sighting. */
+			REQUIRE(slow->lookahead != nullptr);
+			const auto &ahead = *slow->lookahead;
+			const auto head = std::ranges::find(ahead.items, TRLIT_SIGNAL, &TrainReservationLookAheadItem::type);
+			REQUIRE(head != ahead.items.end());
+			REQUIRE(head->start > ahead.current_position + 24);
+			CHECK(ahead.next_extend_position == head->start - 24);
+		}
+		CHECK(claim.HasJoinedExit(at(18)) == (signal > 19));
+		CHECK(claim.HasJoinedExit(at(29)) == (following && signal > 29));
+		CHECK(claim.end == (following && signal > 29 ? 10U : 5U));
+		CHECK(HasReservedTracks(at(19), TRACK_BIT_X) == (signal > 19));
+		if (signal > 19) CHECK(HasReservedTracks(at(signal - 1), TRACK_BIT_X));
+		CHECK_FALSE(HasReservedTracks(at(signal), TRACK_BIT_X));
+		return;
+	}
+	if (request == Request::InsideSignal) {
+		const bool underground = GENERATE(false, true);
+		const bool nearest = GENERATE(false, true);
+		const bool occupied = GENERATE(false, true);
+		CAPTURE(underground, nearest, occupied);
+		if (underground) {
+			crossing(14);
+			_buried_tracks.at({0, at(17)}).signals = TrackdirToTrackdirBits(TRACKDIR_X_SW);
+		} else {
+			signal_at(17);
+		}
+		if (occupied && underground) {
+			REQUIRE(_underground_reservations.Restore(fast->index, {{at(17), TRACKDIR_X_SW, 0, 0}}, 0));
+		} else {
+			REQUIRE(TryReserveRailTrack(at(occupied ? 17 : 19), TRACK_X));
+		}
+		REQUIRE(slow->current_order.IsType(OT_NOTHING));
+		const bool booked = nearest ? YapfTrainFindNearestSafeTile(slow, at(origin), TRACKDIR_X_SW, false) : TryPathReserve(slow);
+		CHECK(HasReservedTracks(at(19), TRACK_BIT_X) == !occupied);
+		if (occupied) {
+			CHECK_FALSE(booked);
+			CHECK_FALSE(HasReservedTracks(at(13), TRACK_BIT_X));
+			CHECK_FALSE(_underground_reservations.Claims().contains(slow->index));
+			if (underground) {
+				CHECK(_underground_reservations.Claims().contains(fast->index));
+			} else {
+				CHECK(HasReservedTracks(at(17), TRACK_BIT_X));
+			}
+			return;
+		}
+		REQUIRE(booked);
+		CHECK(HasReservedTracks(at(13), TRACK_BIT_X));
+		if (underground) {
+			REQUIRE(_underground_reservations.Claims().contains(slow->index));
+			const auto &claim = _underground_reservations.Claims().at(slow->index);
+			CHECK(claim.route[claim.end - 1].tile == at(16));
+			CHECK_FALSE(claim.HasJoinedExit(at(18)));
+		} else {
+			CHECK(HasReservedTracks(at(16), TRACK_BIT_X));
+			CHECK_FALSE(HasReservedTracks(at(17), TRACK_BIT_X));
+		}
+		return;
+	}
+	if (request == Request::NearSignal) {
+		const bool underground = GENERATE(false, true);
+		const uint offset = GENERATE(1U, 2U, 3U);
+		const bool occupied = GENERATE(false, true);
+		const bool nearest = GENERATE(false, true);
+		CAPTURE(underground, offset, occupied, nearest);
+		if (underground) crossing(14);
+		const uint signal = 18 + offset;
+		signal_at(signal);
+		REQUIRE(TryReserveRailTrack(at(signal + 2), TRACK_X));
+		if (occupied) REQUIRE(TryReserveRailTrack(at(19), TRACK_X));
+		REQUIRE(slow->current_order.IsType(OT_NOTHING));
+		const bool booked = nearest ? YapfTrainFindNearestSafeTile(slow, at(origin), TRACKDIR_X_SW, false) : TryPathReserve(slow);
+		CHECK(HasReservedTracks(at(signal + 2), TRACK_BIT_X));
+		CHECK(HasReservedTracks(at(19), TRACK_BIT_X) == (occupied || (booked && offset > 1)));
+		CHECK(HasReservedTracks(at(signal), TRACK_BIT_X) == (occupied && offset == 1));
+		CHECK(booked == !occupied);
+		CHECK(HasReservedTracks(at(13), TRACK_BIT_X) == !occupied);
+		if (underground && !occupied) {
+			REQUIRE(_underground_reservations.Claims().contains(slow->index));
+			const auto &claim = _underground_reservations.Claims().at(slow->index);
+			CHECK(claim.end == 5);
+			CHECK(claim.HasJoinedExit(at(18)) == (offset > 1));
+		} else {
+			CHECK_FALSE(_underground_reservations.Claims().contains(slow->index));
+		}
+		return;
+	}
 	const uint count = GENERATE(0U, 2U, 5U);
 	std::vector<uint> entrances;
 	for (uint i = 0; i < count; ++i) entrances.push_back(14 + 7 * i);
@@ -4136,37 +4270,60 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 		REQUIRE(FindUndergroundConnections(at(start)).exits.contains(at(start + 4)));
 	}
 	constexpr uint signal = 50;
-	SB(_m[at(signal)].m5, 6, 2, to_underlying(RailTileType::Signals));
-	SetPresentSignals(at(signal), SignalAlongTrackdir(TRACKDIR_X_SW));
-	SetSignalType(at(signal), TRACK_X, SignalType::Path);
+	signal_at(signal);
 	Station *target = Station::Create(at(signal + 5));
 	target->owner = _current_company;
 	target->facilities = {StationFacility::Train};
 	target->train_station = TileArea(target->xy, 1, 1);
 	target->rect.BeforeAddTile(target->xy, StationRect::ADD_FORCE);
 	MakeRailStation(target->xy, _current_company, target->index, Axis::X, 0, RAILTYPE_RAIL);
-	slow->current_order.MakeGoToStation(target->index);
-	slow->dest_tile = target->xy;
+	CAPTURE(entrances.size(), blocked, request);
+	AutoRestoreBackup no_temporary(_settings_game.vehicle.train_no_depot_temporary_stop, true);
+	if (request == Request::FreeToEnd || request == Request::SafeToEnd) {
+		/* Without a signal the last legal waiting point is just before the
+		 * non-target depot, even when the search crosses a layer boundary. */
+		MakeRailDepot(at(signal), _current_company, DepotID{0}, DiagDirection::NE, RAILTYPE_RAIL);
+		REQUIRE(IsSafeWaitingPosition(slow, at(signal - 1), TRACKDIR_X_SW, true));
+	}
+	/* Keep long-reserve from booking the following block in the
+	 * full train request. No case may take the occupied rail. */
+	REQUIRE(TryReserveRailTrack(at(signal + 2), TRACK_X));
 	if (blocked) REQUIRE(TryReserveRailTrack(at(signal - 3), TRACK_X));
-	PBSTileInfo end;
-	bool found = false;
-	YapfTrainChooseTrack(slow, at(12), DiagDirection::SW, TRACK_BIT_X, found, true, &end, nullptr);
-	CAPTURE(entrances.size(), blocked, found, TileX(end.tile));
-	CHECK(end.okay == !blocked);
-	if (!blocked) CHECK(end.tile == at(signal - 1));
-	CHECK(HasReservedTracks(at(11), TRACK_BIT_X));
+	if (request == Request::Station) {
+		slow->current_order.MakeGoToStation(target->index);
+		slow->dest_tile = target->xy;
+		PBSTileInfo end;
+		bool found = false;
+		YapfTrainChooseTrack(slow, at(12), DiagDirection::SW, TRACK_BIT_X, found, true, &end, nullptr);
+		CAPTURE(found, TileX(end.tile));
+		CHECK(end.okay == !blocked);
+		if (!blocked) CHECK(end.tile == at(signal - 1));
+	} else {
+		REQUIRE(slow->current_order.IsType(OT_NOTHING));
+		const bool booked = (request == Request::Safe || request == Request::SafeToEnd) ?
+				YapfTrainFindNearestSafeTile(slow, at(origin), TRACKDIR_X_SW, false) : TryPathReserve(slow);
+		REQUIRE(booked == !blocked);
+		if (!blocked) REQUIRE(HasReservedTracks(at(signal - 1), TRACK_BIT_X));
+	}
+	CHECK(HasReservedTracks(at(origin), TRACK_BIT_X));
 	CHECK(HasReservedTracks(at(signal - 3), TRACK_BIT_X));
-	for (uint x = 12; x < signal; ++x) {
+	for (uint x = (request == Request::ToEntry ? 14 : origin + 1); x < signal; ++x) {
 		if (x != signal - 3 && IsPlainRailTile(at(x)) && GetTileZ(at(x)) == 0) {
 			CAPTURE(x);
 			CHECK(HasReservedTracks(at(x), TRACK_BIT_X) == !blocked);
 		}
 	}
+	CHECK(HasReservedTracks(at(signal + 2), TRACK_BIT_X));
 	CHECK_FALSE(HasReservedTracks(at(signal), TRACK_BIT_X));
 	if (!entrances.empty() && !blocked) {
 		REQUIRE(_underground_reservations.Claims().contains(slow->index));
 		const auto &claim = _underground_reservations.Claims().at(slow->index);
-		for (uint start : entrances) CHECK(claim.HasJoinedExit(at(start + 4)));
+		for (uint start : entrances) {
+			CHECK(claim.HasJoinedExit(at(start + 4)));
+			/* The surface follower ends here, but the directed railway continues.
+			 * This must also hold before the braking preview has been rebuilt. */
+			CHECK_FALSE(IsSafeWaitingPosition(slow, at(start - 1), TRACKDIR_X_SW, true, false));
+		}
 		CHECK(claim.end == 5 * entrances.size());
 	} else {
 		CHECK_FALSE(_underground_reservations.Claims().contains(slow->index));
@@ -9095,6 +9252,42 @@ TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried train held at its last rese
 	/* A retry on the native cadence finds the same hold and keeps the flag. */
 	for (int i = 0; i < _settings_game.pf.path_backoff_interval + 2; ++i) REQUIRE(moving->Tick());
 	CHECK(moving->flags.Test(VehicleRailFlag::Stuck) == stuck);
+}
+
+TEST_CASE_METHOD(BuriedTrainMovementFixture, "PBS - an unassigned train brakes and retries at a real underground signal", "[underground-movement][buried-retry]")
+{
+	AutoRestoreBackup reverse_at_signals(_settings_game.pf.reverse_at_signals, false);
+	const TileIndex held = PlaceBuried(moving, 24, TILE_SIZE - 4);
+	const TileIndex signal = PlaceBuried(waiting, 25, TILE_SIZE - 1);
+	_buried_tracks.at({level, signal}).signals = TrackdirToTrackdirBits(TRACKDIR_X_SW);
+	REQUIRE(_underground_reservations.ReleaseThrough(moving->index, 1));
+	REQUIRE(_underground_reservations.Restore(moving->index,
+			{{held, TRACKDIR_X_SW, level, level}, {signal, TRACKDIR_X_SW, level, level}}, 0, 1));
+	moving->current_order.Free();
+	moving->gcache.cached_weight = 100;
+	moving->gcache.cached_power = 1000;
+	moving->gcache.cached_max_track_speed = 120;
+	moving->tcache.cached_max_curve_speed = 120;
+	moving->tcache.cached_deceleration = 4;
+	moving->tcache.cached_uncapped_decel = 4;
+	moving->tcache.cached_tflags |= TCF_RL_BRAKING;
+	moving->acceleration = 8;
+	moving->cur_speed = 80;
+	REQUIRE(moving->lookahead == nullptr);
+	const auto limit = moving->GetCurrentMaxSpeedInfo();
+	CHECK(limit.strict_max_speed < 80);
+	CHECK(limit.strict_max_speed == limit.advisory_max_speed);
+	moving->x_pos = 25 * TILE_SIZE - 1;
+	moving->cur_speed = 15;
+	moving->progress = 0;
+	REQUIRE(moving->Tick());
+	CHECK(moving->cur_speed != 0);
+	for (int i = 0; i < 16 && moving->cur_speed != 0; ++i) REQUIRE(moving->Tick());
+	CHECK(moving->cur_speed == 0);
+	CHECK(moving->flags.Test(VehicleRailFlag::Stuck));
+	CHECK(moving->x_pos == 25 * TILE_SIZE - 1);
+	CHECK(_underground_reservations.Claims().at(moving->index).end == 1);
+	CHECK(_underground_reservations.Claims().contains(waiting->index));
 }
 
 TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried train clears the stuck flag once its reservation reaches on", "[underground-movement]")

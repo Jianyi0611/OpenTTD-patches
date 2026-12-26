@@ -2756,25 +2756,12 @@ bool IsSafeWaitingPosition(const Train *v, TileIndex tile, Trackdir trackdir, bo
 	if (!FollowWaitingPosition(ft, tile, trackdir)) {
 		const auto legacy_end = GetLegacyEntranceEnd(v, tile, trackdir);
 		if (legacy_end.prog != nullptr) return legacy_end.IsEndRuleSatisfied(v);
-		if (v->current_order.IsType(OT_GOTO_STATION) || v->current_order.IsType(OT_GOTO_WAYPOINT)) {
-			const auto mouth = GetUndergroundApproach(tile, trackdir);
-			if (mouth != INVALID_TILE && CanUseUndergroundEntrance(v, mouth)) {
-				const auto claim = _underground_reservations.Claims().find(v->Primary()->index);
-				/* While extending from this directed, booked approach the
-				 * entrance itself cannot satisfy the request for a new safe
-				 * stopping point. Keep the current block until the following
-				 * underground and surface pieces have actually been booked. */
-				if (claim != _underground_reservations.Claims().end() &&
-						!(v->lookahead && v->lookahead->reservation_end_tile == tile &&
-						v->lookahead->reservation_end_trackdir == trackdir)) return include_line_end;
-				/* A depot departure chooses its underground route at the mouth. */
-				if (claim == _underground_reservations.Claims().end() &&
-						v->GetMovingFront()->track == TRACK_BIT_DEPOT) return include_line_end;
-				/* A through mouth is not a dead end. A train waiting with its
-				 * nose here would block another train's exit from the tunnel. */
-				if (!FindUndergroundConnections(mouth).exits.empty()) return false;
-			}
-		}
+		/* The surface follower cannot cross layers. An existing claim, a
+		 * missing braking preview or a change of order does not turn the
+		 * approach into a line end. Explicit end rules were handled above. */
+		const auto mouth = GetUndergroundApproach(tile, trackdir);
+		if (mouth != INVALID_TILE && CanUseUndergroundEntrance(v, mouth) &&
+				!FindUndergroundConnections(mouth).exits.empty()) return false;
 		/* Last tile of a terminus station is a safe position. */
 		if (include_line_end) return true;
 	}

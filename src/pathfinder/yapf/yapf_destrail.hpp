@@ -99,7 +99,7 @@ public:
 	/** @copydoc CYapfBaseT::PfDetectDestinationFunc */
 	inline bool PfDetectDestination(Node &n)
 	{
-		return this->PfDetectDestination(n.GetLastTile(), n.GetLastTrackdir());
+		return n.underground_signal_end != 0 || this->PfDetectDestination(n.GetLastTile(), n.GetLastTrackdir());
 	}
 
 	/** @copydoc CYapfBaseT::PfDetectDestinationTileFunc */

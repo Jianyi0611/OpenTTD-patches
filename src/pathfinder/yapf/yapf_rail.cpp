@@ -353,7 +353,7 @@ public:
 	{
 		const auto &safe_position_nodes = CYapfReserveTrackSafePositionNodes<Node>::safe_position_nodes;
 		for (auto it = safe_position_nodes.rbegin(); it != safe_position_nodes.rend(); ++it) {
-			if (this->FindSafePositionOnNode(*it)) return;
+			if ((*it)->underground_signal_end == 0 && this->FindSafePositionOnNode(*it)) return;
 		}
 	}
 
@@ -434,7 +434,15 @@ public:
 					GetUndergroundApproach(origin, train->lookahead->reservation_end_trackdir) == node->underground_entrance;
 			const bool fully_booked = claim != _underground_reservations.Claims().end() &&
 					claim->second.end == claim->second.route.size() && IsBuriedPortalExit(claim->second.route.back());
-			const bool following = fully_booked && (!first || at_entry) && std::none_of(
+			/* A signal inside the previous tunnel may be reserving a new
+			 * block from its outlet. Require the exact directed origin of
+			 * that transaction, not just an existing underground claim. */
+			const bool from_exit = fully_booked && train->lookahead &&
+					train->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach) &&
+					train->lookahead->reservation_end_tile == origin && claim->second.route.back().tile == origin &&
+					train->lookahead->reservation_end_trackdir == claim->second.route.back().direction &&
+					!claim->second.HasJoinedExit(origin);
+			const bool following = fully_booked && (!first || at_entry || from_exit) && std::none_of(
 					claim->second.route.begin() + claim->second.first, claim->second.route.end(),
 					[&](const auto &step) { return step.tile == node->underground_entrance && IsBuriedPortal(step) && !IsBuriedPortalExit(step); });
 			const bool same_exit = first && fully_booked && at_entry && claim->second.route.back().tile == node->underground_exit;
@@ -467,6 +475,10 @@ public:
 					acquired += route.size();
 				}
 				const auto &booked = _underground_reservations.Claims().at(train->index);
+				/* Never use a preview to authorise a different block, even if
+				 * a conditional restriction changed during the transaction. */
+				if (node->underground_signal_end != 0 && (required_outlet != INVALID_TILE ||
+						booked.end != booked.route.size() - route.size() + node->underground_signal_end)) return false;
 				if (booked.end < booked.route.size()) {
 					set_reservation_end(node->parent);
 					/* The first buried signal is the new stopping point. The
@@ -840,21 +852,50 @@ static void ExpandUndergroundRailEdges(Tpf &pf, typename Tpf::Node &old_node, bo
 			!pf.AllowsRailRouteStep(entrance, DiagDirToDiagTrackdir(TrackdirToExitdir(td)))) return;
 
 	std::map<TileIndex, UndergroundPathSignal> exit_signals;
-	const auto network = FindUndergroundConnectionsWithSignals(entrance, INVALID_TILE, nullptr, v,
-			{old_node.last_non_reserve_through_signal_tile, old_node.last_non_reserve_through_signal_td,
-					old_node.last_non_reserve_through_signal_level}, &exit_signals, workshop);
+	const UndergroundPathSignal previous{old_node.last_non_reserve_through_signal_tile,
+			old_node.last_non_reserve_through_signal_td, old_node.last_non_reserve_through_signal_level};
+	const auto network = FindUndergroundConnectionsWithSignals(entrance, INVALID_TILE, nullptr, v, previous, &exit_signals, workshop);
 	const auto preferred = prefer_ordered_facilities ? PreferredUndergroundExits(v, entrance, network) : std::vector<TileIndex>{};
 	for (const auto &[exit, distance] : network.exits) {
 		if (!preferred.empty() && std::ranges::find(preferred, exit) == preferred.end()) continue;
 		const auto outward = ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit)));
 		typename Tpf::TrackFollower onward(v, pf.GetCompatibleRailTypes());
-		if (!pf.AllowsRailRouteStep(exit, DiagDirToDiagTrackdir(outward)) || !onward.FollowFromUndergroundExit(exit, outward)) continue;
+		const Trackdir out_td = DiagDirToDiagTrackdir(outward);
+		if (!pf.AllowsRailRouteStep(exit, out_td)) continue;
+		/* A signal inside the edge can be reached even if the surface
+		 * beyond it is occupied. Compete in the same nearest-safe search
+		 * without entering that surface rail or reserving during search. */
+		const auto signal = exit_signals.find(exit);
+		if (Tpf::TrackFollower::DoTrackMasking() && signal != exit_signals.end() && signal->second != previous) {
+			std::vector<UndergroundRouteStep> route;
+			const auto path = FindUndergroundConnectionsWithSignals(entrance, exit, &route, v, previous);
+			if (!path.exits.contains(exit) || route.size() + 1 != distance) continue;
+			AddUndergroundPortalSteps(route, entrance, exit);
+			const auto end = _underground_reservations.ProbeSignalEnd(*v, route);
+			if (!end) continue;
+			if (*end != 0) {
+				onward.new_tile = exit;
+				onward.new_td_bits = TrackdirToTrackdirBits(out_td);
+				pf.AddMultipleNodes(&old_node, onward, [&](auto &n) {
+					n.underground_entrance = entrance;
+					n.underground_exit = exit;
+					n.underground_distance = distance + 1;
+					n.underground_penalty = network.exit_penalty.at(exit);
+					n.underground_signal_end = static_cast<uint>(*end);
+				});
+				continue;
+			}
+		}
+		if (!onward.FollowFromUndergroundExit(exit, outward)) continue;
+		/* Nearest-safe-position searches mask occupied tracks on every
+		 * surface step, including the first rail beyond a layered exit. */
+		if (!onward.MaskReservedTracks()) continue;
 		pf.AddMultipleNodes(&old_node, onward, [&](auto &n) {
 			n.underground_entrance = entrance;
 			n.underground_exit = exit;
 			n.underground_distance = distance + 1;
 			n.underground_penalty = network.exit_penalty.at(exit);
-			if (const auto signal = exit_signals.find(exit); signal != exit_signals.end()) {
+			if (signal != exit_signals.end()) {
 				std::tie(n.last_non_reserve_through_signal_tile, n.last_non_reserve_through_signal_td,
 						n.last_non_reserve_through_signal_level) = signal->second;
 			}
@@ -1029,12 +1070,16 @@ protected:
 	}
 
 public:
+	bool CanExpandUnderground() const { return !_unfinished_portals.empty(); }
+
 	/** @copydoc CYapfBaseT::PfFollowNodeFunc */
 	inline void PfFollowNode(Node &old_node)
 	{
 		TrackFollower follower{Yapf().GetVehicle(), Yapf().GetCompatibleRailTypes()};
-		if (follower.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir()) && follower.MaskReservedTracks()) {
-			Yapf().AddMultipleNodes(&old_node, follower);
+		if (follower.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir())) {
+			if (follower.MaskReservedTracks()) Yapf().AddMultipleNodes(&old_node, follower);
+		} else if (this->CanExpandUnderground()) {
+			ExpandUndergroundRailEdges(Yapf(), old_node, false);
 		}
 	}
 

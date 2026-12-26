@@ -360,6 +360,10 @@ public:
 	 * update/staleness bug class and changes the save format. */
 	uint8_t GetSignalAspect(TileIndex tile, int level, Trackdir td) const;
 
+	/** Preview a block without acquiring track or slots. A blocked path
+	 * returns nullopt, zero means to keep searching beyond the exit. */
+	std::optional<size_t> ProbeSignalEnd(const Train &train, const std::vector<UndergroundRouteStep> &route);
+
 	/** Can the entire train wait before the first protected underground signal? */
 	bool HasEntryWaitingPosition(const std::vector<UndergroundRouteStep> &route, uint train_length) const
 	{
