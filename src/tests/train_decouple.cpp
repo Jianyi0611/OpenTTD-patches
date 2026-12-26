@@ -4343,9 +4343,9 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 			_buried_tracks.emplace(std::pair{0, at(x)}, BuriedTrack{at(x), 0, label, TRACK_BIT_X, _current_company.base()});
 		}
 	};
-	enum class Request { Station, Free, Safe, FreeToEnd, SafeToEnd, AtEntry, ToEntry, NearSignal, InsideSignal, OrderedSignal, ContinueInside, ExitStart, ExitStop, ExitLink, SavedLink };
+	enum class Request { Station, Free, Safe, FreeToEnd, SafeToEnd, AtEntry, ToEntry, NearSignal, InsideSignal, OrderedSignal, ContinueInside, ExitStart, ExitStop, ExitLink, SavedLink, Sighting };
 	const auto request = GENERATE(Request::Station, Request::Free, Request::Safe, Request::FreeToEnd, Request::SafeToEnd, Request::AtEntry, Request::ToEntry, Request::NearSignal, Request::InsideSignal, Request::OrderedSignal, Request::ContinueInside,
-			Request::ExitStart, Request::ExitStop, Request::ExitLink, Request::SavedLink);
+			Request::ExitStart, Request::ExitStop, Request::ExitLink, Request::SavedLink, Request::Sighting);
 	const uint origin = request == Request::AtEntry ? 13 : 11;
 	Place(slow, origin, 24);
 	slow->gcache.cached_weight = 100;
@@ -4374,6 +4374,79 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 		slow->current_order.MakeGoToStation(target->index);
 		slow->dest_tile = target->xy;
 	};
+	if (request == Request::Sighting) {
+		/* The head on the first tile inside the entrance becomes visible
+		 * before the train itself changes layers. The next real signal is
+		 * immediately beyond the outlet. */
+		enum class Protection { Clear, Occupied, ShortAspect, TwoHeads, Pass, Intervening, PassShort, Adjacent, AdjacentHeld, AspectLimited };
+		const auto protection = GENERATE(Protection::Clear, Protection::Occupied, Protection::ShortAspect, Protection::TwoHeads,
+				Protection::Pass, Protection::Intervening, Protection::PassShort,
+				Protection::Adjacent, Protection::AdjacentHeld, Protection::AspectLimited);
+		const bool adjacent = protection == Protection::Adjacent || protection == Protection::AdjacentHeld || protection == Protection::AspectLimited;
+		const bool passing = adjacent || protection == Protection::Pass || protection == Protection::Intervening || protection == Protection::PassShort;
+		CAPTURE(protection);
+		AutoRestoreBackup expert(_settings_game.vehicle.realistic_braking_aspect_limited, static_cast<uint8_t>(adjacent && protection != Protection::AspectLimited ? TRBALM_OFF : TRBALM_ON));
+		AutoRestoreBackup<uint8_t> aspects(_extra_aspects, 2);
+		AutoRestoreBackup<uint8_t> distance(_default_signal_style_lookahead_extra_aspects, (protection == Protection::ShortAspect || protection == Protection::PassShort) ? 0 : 2);
+		AutoRestoreBackup<uint8_t> backoff(_settings_game.pf.path_backoff_interval, 20);
+		AutoRestoreBackup<bool> headless(_network_dedicated, true);
+		crossing(14);
+		if (passing) {
+			/* Start one pixel before a real signal. */
+			signal_at(12);
+			SetSignalStateByTrackdir(at(12), TRACKDIR_X_SW, SignalState::Green);
+			slow->x_pos = 12 * TILE_SIZE - 1;
+		}
+		if (adjacent || !passing || protection == Protection::Intervening) _buried_tracks.at({0, at(15)}).signals = TrackdirToTrackdirBits(TRACKDIR_X_SW);
+		if (protection == Protection::TwoHeads) _buried_tracks.at({0, at(17)}).signals = TrackdirToTrackdirBits(TRACKDIR_X_SW);
+		if (adjacent) _buried_tracks.at({0, at(16)}).signals = TrackdirToTrackdirBits(TRACKDIR_X_SW);
+		signal_at(19);
+		signal_at(36);
+		for (uint x : {12U, 13U}) REQUIRE(TryReserveRailTrack(at(x), TRACK_X));
+		std::vector<UndergroundRouteStep> route;
+		for (uint x = 14; x <= 18; ++x) route.push_back({at(x), TRACKDIR_X_SW, 0, 0});
+		REQUIRE(_underground_reservations.Restore(slow->index, route, 0, adjacent ? 1 : route.size()));
+		if (adjacent) slow->vcache.cached_max_speed = 80;
+		if (protection == Protection::AdjacentHeld) {
+			REQUIRE(_underground_reservations.Restore(fast->index, {{at(17), TRACKDIR_X_SW, 0, 0}}, 0));
+		}
+		if (protection == Protection::Occupied) {
+			Place(medium, 24, 24);
+			REQUIRE(TryReserveRailTrack(medium->tile, TRACK_X));
+		}
+		slow->current_order.Free();
+		slow->tick_counter = 5;
+		slow->cur_speed = 80;
+		FillTrainReservationLookAhead(slow);
+		REQUIRE(slow->lookahead);
+		REQUIRE(slow->lookahead->reservation_end_tile == at(13));
+		if (passing) {
+			REQUIRE_FALSE(HasReservedTracks(at(19), TRACK_BIT_X));
+			REQUIRE(TrainController(slow, nullptr, false));
+			REQUIRE(slow->tile == at(12));
+			if (adjacent) {
+				/* A one-tile interval cannot absorb the braking distance.
+				 * Acquire it safely even if the following request fails. */
+				const auto &claims = _underground_reservations.Claims();
+				CHECK(claims.at(slow->index).end == (protection == Protection::Adjacent ? 5 : 2));
+				if (protection == Protection::AdjacentHeld) CHECK(claims.at(fast->index).end == 1);
+				CHECK_FALSE(HasReservedTracks(at(19), TRACK_BIT_X));
+				return;
+			}
+			CHECK(HasReservedTracks(at(19), TRACK_BIT_X) == (protection == Protection::Pass));
+			CHECK(HasReservedTracks(at(35), TRACK_BIT_X) == (protection == Protection::Pass));
+			return;
+		}
+		for (uint n = 0; n < 40 && slow->x_pos < 13 * int(TILE_SIZE); ++n) REQUIRE(TrainController(slow, nullptr, false));
+		REQUIRE(slow->tile == at(13));
+		CHECK_FALSE(HasReservedTracks(at(19), TRACK_BIT_X));
+		for (uint n = 0; n < 12; ++n) REQUIRE(TrainController(slow, nullptr, false));
+		CHECK(slow->tile == at(13));
+		CHECK(HasReservedTracks(at(19), TRACK_BIT_X) == (protection == Protection::Clear));
+		CHECK(HasReservedTracks(at(35), TRACK_BIT_X) == (protection == Protection::Clear));
+		if (protection == Protection::Occupied) CHECK(GetTrainForReservation(medium->tile, TRACK_X) == medium);
+		return;
+	}
 	if (request == Request::ExitStart || request == Request::ExitLink) {
 		/* A reservation search starting from a layered exit must make
 		 * progress, even when a signal immediately follows the mouth. */

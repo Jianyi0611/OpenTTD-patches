@@ -136,7 +136,7 @@ struct ChooseTrainTrackResult {
 
 btree::btree_map<SignalSpeedKey, SignalSpeedValue> _signal_speeds;
 
-static void TryLongReserveChooseTrainTrackFromReservationEnd(Train *v, bool no_reserve_vehicle_tile = false);
+static void TryLongReserveChooseTrainTrackFromReservationEnd(Train *v, bool no_reserve_vehicle_tile = false, bool passed_signal = false);
 static ChooseTrainTrackResult ChooseTrainTrack(Train *v, TileIndex tile, DiagDirection enterdir, TrackBits tracks, ChooseTrainTrackFlags flags, ChooseTrainTrackLookAheadState lookahead_state = {});
 static bool TrainApproachingLineEnd(Train *moving_front, bool signal, bool reverse);
 static bool TrainCheckIfLineEnds(Train *moving_front, bool reverse, bool retry_pbs);
@@ -1637,12 +1637,14 @@ static bool ReserveBuriedExitAhead(Train *train, const UndergroundRouteStep *her
 	ahead->cached_zpos = train->CalculateOverallZPos();
 	ahead->speed_restriction = train->speed_restriction;
 	ahead->flags.Set(TrainReservationLookAheadFlag::BuriedExitApproach);
-	if (_settings_game.vehicle.realistic_braking_aspect_limited == TRBALM_ON && _extra_aspects != 0) {
+	if (train->UsingRealisticBraking()) {
 		/* The signal and reservation positions share the nose as their origin,
 		 * including when the first underground piece is still ahead of it. */
 		int position = distance_to_piece_end - BuriedTrackLength(*here);
-		ahead->lookahead_end_position = 0;
-		AddPreviousBuriedSignal(*ahead, _underground_reservations.Claims().at(train->index).route.data(), here, position);
+		if (_settings_game.vehicle.realistic_braking_aspect_limited == TRBALM_ON && _extra_aspects != 0) {
+			ahead->lookahead_end_position = 0;
+			AddPreviousBuriedSignal(*ahead, _underground_reservations.Claims().at(train->index).route.data(), here, position);
+		}
 		for (auto piece = here; piece <= mouth; ++piece) {
 			if (const auto style = BuriedSignalStyle(*piece)) AddBuriedLookAheadSignal(*ahead, *piece, position, *style);
 			position += BuriedTrackLength(*piece);
@@ -2017,7 +2019,7 @@ static bool LookAheadJoinsBuriedEntry(const TrainReservationLookAhead &ahead, co
 }
 
 static const TraceRestrictProgram *BuriedProgramFacing(const UndergroundRouteStep &step);
-static std::optional<int> BuriedLongReserveSighting(const Train *train, const auto &path, size_t index, int max_distance);
+static std::optional<int> BuriedLongReserveSighting(const Train *train, const auto &path, size_t index, int max_distance, std::optional<uint8_t> passed = std::nullopt);
 
 /** Moving trains close to their next signal get the same retry opportunity as
  * on plain rail, even when the previous attempt was blocked by another train.
@@ -2087,7 +2089,8 @@ static bool WaitAtBuriedSignal(Train *train, bool *signal_wait = nullptr)
 	const auto here = TileVirtXY(front->x_pos, front->y_pos);
 	const bool exit_approach = train->lookahead && train->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach);
 	if ((train->tick_counter & 7) == 0 && train->lookahead &&
-			(exit_approach || claims.at(train->index).joined_exit != INVALID_TILE) && !HasReservationBrakingRoom(train)) {
+			(exit_approach || claims.at(train->index).joined_exit != INVALID_TILE) &&
+			!HasReservationBrakingRoom(train, ReservationRetryMargin(train))) {
 		bool can_extend = exit_approach;
 		if (!can_extend) {
 			/* Only extend native lookahead that leads off the nose's next outlet. */
@@ -2125,6 +2128,23 @@ static bool WaitAtBuriedSignal(Train *train, bool *signal_wait = nullptr)
 				found_front = true;
 				int distance = BuriedTrackMargin(front, *physical);
 				for (auto step = std::next(physical); step != end; ++step) distance += BuriedTrackLength(*step);
+				/* Two crossings share one claim, but the surface link is
+				 * stored only in the native preview. Count it once before
+				 * asking for another block in the later crossing. */
+				const auto exit = std::find_if(physical, end, IsBuriedPortalExit);
+				if (exit != end && std::next(exit) != end && train->lookahead && train->UsingRealisticBraking()) {
+					const auto &ahead = *train->lookahead;
+					int suffix = 0;
+					for (auto it = end; it != std::next(exit);) {
+						const auto &step = *--it;
+						suffix += BuriedTrackLength(step);
+						if (!IsBuriedPortal(step)) continue;
+						if (LookAheadJoinsBuriedEntry(ahead, step)) {
+							distance = std::max(distance, ahead.reservation_end_position - ahead.current_position + suffix);
+						}
+						break;
+					}
+				}
 				needs_following_block = near_signal || !train->UsingRealisticBraking() || distance <= retry_distance;
 				/* An early rebuild can move the visible braking target back
 				 * to an unseen intermediate signal. Let its sighting trigger
@@ -2151,7 +2171,6 @@ static bool WaitAtBuriedSignal(Train *train, bool *signal_wait = nullptr)
 						}
 					}
 				}
-				const auto exit = std::find_if(physical, end, IsBuriedPortalExit);
 				if (exit != end) ReserveBuriedExitAhead(train, &*physical, &*exit);
 			}
 		}
@@ -7064,14 +7083,9 @@ static bool OnlyOwnTrainOnBridgeEntrance(const Train *consist, const Train *fron
 /** YAPF reports the last surface tile for a path ending inside a tunnel.
  * Only a booked continuation up to a real facing head supplies a stopping
  * point. The ramp itself remains an ordinary, non-stopping track. */
-static bool ReservationEndsAtBuriedSignal(const Train *train, TileIndex tile, Trackdir td)
+static std::optional<size_t> FindBuriedSignalApproach(const Train *train, const auto &path, TileIndex tile, Trackdir td)
 {
-	const auto &claims = _underground_reservations.Claims();
-	if (claims.empty()) return false;
-	const auto it = claims.find(train->index);
-	if (it == claims.end()) return false;
-	const auto &path = it->second;
-	if (path.first >= path.end) return false;
+	if (path.first >= path.end) return std::nullopt;
 	size_t end = path.end;
 	if (end == path.route.size()) {
 		/* YAPF returns the last surface approach for a crossing protected
@@ -7079,21 +7093,30 @@ static bool ReservationEndsAtBuriedSignal(const Train *train, TileIndex tile, Tr
 		 * crossing a second time and unwind its connecting surface track. */
 		const auto &exit = path.route.back();
 		if (!IsBuriedPortalExit(exit) || path.HasJoinedExit(exit.tile) ||
-				!IsSafeWaitingPosition(train, exit.tile, exit.direction, false, _settings_game.pf.forbid_90_deg)) return false;
+				!IsSafeWaitingPosition(train, exit.tile, exit.direction, false, _settings_game.pf.forbid_90_deg)) return std::nullopt;
 		--end;
 	} else if (end > path.route.size() || !BuriedSignalStyle(path.route[end])) {
-		return false;
+		return std::nullopt;
 	}
 
 	/* A single reservation can cross several tunnels. Check the entrance
 	 * of the last block, not an earlier portal still under the tail. */
 	const TileIndex mouth = GetUndergroundApproach(tile, td);
-	if (mouth == INVALID_TILE) return false;
+	if (mouth == INVALID_TILE) return std::nullopt;
 	for (size_t i = end; i > path.first; --i) {
 		const auto &step = path.route[i - 1];
-		if (IsBuriedPortal(step)) return MatchesBuriedEntrance(step, mouth, td);
+		if (!IsBuriedPortal(step)) continue;
+		if (MatchesBuriedEntrance(step, mouth, td)) return i - 1;
+		break;
 	}
-	return false;
+	return std::nullopt;
+}
+
+static bool ReservationEndsAtBuriedSignal(const Train *train, TileIndex tile, Trackdir td)
+{
+	const auto &claims = _underground_reservations.Claims();
+	const auto it = claims.find(train->index);
+	return it != claims.end() && FindBuriedSignalApproach(train, it->second, tile, td).has_value();
 }
 
 /** Only an unentered, unshared first block attached to this approach can be cancelled. */
@@ -8109,6 +8132,12 @@ public:
 	}
 };
 
+static bool HasSignalBrakingDistance(const TrainDecelerationStats &stats, int speed, int delta_z, int distance)
+{
+	delta_z += delta_z >> 2; // Slightly overestimate slope changes to compensate for non-uniform descents
+	return GetRealisticBrakingDistanceForSpeed(stats, speed, 0, delta_z) <= distance;
+}
+
 static bool IsReservationLookAheadLongEnough(const Train *v, const ChooseTrainTrackLookAheadState &lookahead_state)
 {
 	if (!v->UsingRealisticBraking() || v->lookahead == nullptr) return true;
@@ -8189,14 +8218,8 @@ static bool IsReservationLookAheadLongEnough(const Train *v, const ChooseTrainTr
 		}
 	}
 
-	if (found_signal) {
-		int delta_z = v->lookahead->reservation_end_z - signal_z;
-		delta_z += (delta_z >> 2); // Slightly overestimate slope changes to compensate for non-uniform descents
-		int64_t distance = GetRealisticBrakingDistanceForSpeed(stats, signal_speed, 0, delta_z);
-		if (signal_position + distance <= v->lookahead->reservation_end_position) return true;
-	}
-
-	return false;
+	return found_signal && HasSignalBrakingDistance(stats, signal_speed, v->lookahead->reservation_end_z - signal_z,
+			v->lookahead->reservation_end_position - signal_position);
 }
 
 static bool LookaheadWithinCurrentTunnelBridge(const Train *t)
@@ -8250,6 +8273,83 @@ static TileIndex CheckLongReservePbsTunnelBridgeOnTrackdir(Train *v, TileIndex t
 	return INVALID_TILE;
 }
 
+/** Check the actual stopping distance, including the reserved crossing
+ * beyond the end of the native preview. Never consume an indication
+ * a second time just because the surface approach is short. */
+static bool ShouldExtendBuriedApproach(const Train *train, const auto &path, size_t entry, bool passed_signal)
+{
+	const auto &ahead = *train->lookahead;
+	if (ApproachingBuriedSignal(train, path)) return true;
+	if (ahead.reservation_end_position - ahead.current_position < 24 &&
+			BuriedLongReserveSighting(train, path, entry, 24)) return true;
+
+	if (!passed_signal && std::ranges::none_of(ahead.items, [&](const auto &item) {
+			const int distance = item.start - ahead.current_position;
+			return item.type == TRLIT_SIGNAL && distance >= 0 && distance <= 24;
+		})) return false;
+
+	int distance = 0;
+	int z = 0;
+	int speed = train->vcache.cached_max_speed;
+	bool found = false;
+	for (const auto &item : ahead.items) {
+		if (item.type != TRLIT_SIGNAL || item.start <= ahead.current_position + 24) continue;
+		distance = ahead.reservation_end_position - item.start;
+		z = item.z_pos;
+		if (item.data_id != 0) speed = std::min<int>(speed, item.data_id);
+		found = true;
+		break;
+	}
+	for (size_t i = entry; i < path.end; ++i) {
+		const auto &step = path.route[i];
+		const auto rail = FindBuriedTile(std::min(step.entry_level, step.exit_level), step.tile);
+		if (rail == _buried_tracks.end()) {
+			if (!IsBuriedPortal(step)) return false;
+		} else if (rail->second.HasFacility()) {
+			return false;
+		} else if (HasBit(rail->second.signals, step.direction)) {
+			if (found || (_settings_game.vehicle.realistic_braking_aspect_limited == TRBALM_ON && _extra_aspects != 0) ||
+					BuriedProgramFacing(step) != nullptr || IsBuriedPortal(step)) return false;
+			z = step.entry_level * TILE_HEIGHT;
+			found = true;
+		}
+		if (found) distance += BuriedTrackLength(step);
+	}
+	if (!found) return true;
+	const int end_z = path.route[path.end - 1].exit_level * int(TILE_HEIGHT);
+	return !HasSignalBrakingDistance(TrainDecelerationStats(train, ahead.cached_zpos), speed, end_z - z, distance);
+}
+
+/** Plain rail can extend again in the same request when two signals
+ * leave too little room to brake. Recheck the actual new claim after
+ * the first transaction, which can also reroute a yielding train. */
+static void CheckShortBuriedBlock(Train *train, size_t first, const UndergroundRouteStep &signal)
+{
+	if (!train->UsingRealisticBraking() || (_settings_game.vehicle.realistic_braking_aspect_limited == TRBALM_ON && _extra_aspects != 0)) return;
+	const auto &claims = _underground_reservations.Claims();
+	const auto found = claims.find(train->index);
+	if (found == claims.end()) return;
+	const auto &path = found->second;
+	if (first < path.first || first >= path.end || !path.shared.empty() || !EndsBeforeBuriedSignal(path)) return;
+	const auto &start = path.route[first];
+	const auto &stop = path.route[path.end];
+	if (start.tile != signal.tile || start.entry_level != signal.entry_level || start.direction != signal.direction ||
+			IsBuriedPortal(stop) || BuriedProgramFacing(stop) != nullptr || !BuriedSignalStyle(start)) return;
+
+	int distance = 0;
+	for (size_t i = first; i < path.end; ++i) {
+		const auto &step = path.route[i];
+		const auto rail = FindBuriedTile(std::min(step.entry_level, step.exit_level), step.tile);
+		if (rail == _buried_tracks.end() || rail->second.HasFacility() || !path.route[i + 1].Continues(step)) return;
+		distance += BuriedTrackLength(step);
+	}
+	const int z = start.entry_level * int(TILE_HEIGHT);
+	if (!HasSignalBrakingDistance(TrainDecelerationStats(train, z), train->vcache.cached_max_speed,
+			stop.entry_level * int(TILE_HEIGHT) - z, distance)) {
+		ExtendBuriedAutoYieldReservation(train);
+	}
+}
+
 static constexpr int SIGNAL_RETRY_SPACING = TILE_SIZE / 4;
 
 /** An ordinary long-reserve request can lose the race with a clearing
@@ -8281,16 +8381,17 @@ static void ScheduleVisibleSignalRetry(Train *train, TileIndex origin, Trackdir 
 
 bool _long_reserve_disabled = false;
 
-static void TryLongReserveChooseTrainTrack(Train *v, TileIndex tile, Trackdir td, bool force_res, ChooseTrainTrackLookAheadState lookahead_state)
+static void TryLongReserveChooseTrainTrack(Train *v, TileIndex tile, Trackdir td, bool force_res, ChooseTrainTrackLookAheadState lookahead_state, bool passed_signal = false)
 {
 	if (_long_reserve_disabled) return;
 
 	/* The booked approach to a buried exit also provides braking room. Once
 	 * native PBS has reached a safe surface boundary, use that room before
 	 * extending into another surface signal block. */
-	bool buried_exit_has_room = v->UsingRealisticBraking() && v->lookahead && v->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach) &&
-			HasReservationBrakingRoom(v);
-	if (buried_exit_has_room && _settings_game.vehicle.realistic_braking_aspect_limited == TRBALM_ON && _extra_aspects != 0) {
+	bool buried_exit_has_room = !passed_signal && v->UsingRealisticBraking() && v->lookahead &&
+			v->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach) &&
+			HasReservationBrakingRoom(v, ReservationRetryMargin(v));
+	if (buried_exit_has_room) {
 		/* At a signal sighting, let the native test consider braking from
 		 * the next signal. Enough room from the nose alone does not prove
 		 * that this indication will last until the next one is visible. */
@@ -8397,11 +8498,8 @@ static void TryLongReserveChooseTrainTrack(Train *v, TileIndex tile, Trackdir td
 		const auto claim = _underground_reservations.Claims().find(v->index);
 		if (claim != _underground_reservations.Claims().end()) {
 			const auto &path = claim->second;
-			if (ReservationEndsAtBuriedSignal(v, tile, td) &&
-					(ApproachingBuriedSignal(v, path) || std::ranges::any_of(v->lookahead->items, [&](const auto &item) {
-						const int distance = item.start - v->lookahead->current_position;
-						return item.type == TRLIT_SIGNAL && distance >= 0 && distance <= 24;
-					}))) {
+			const auto entry = FindBuriedSignalApproach(v, path, tile, td);
+			if (entry && ShouldExtendBuriedApproach(v, path, *entry, passed_signal)) {
 				/* The last entrance may follow a different, still occupied
 				 * crossing. Only extend from a proven, directed approach. */
 				const Train *front = v->GetMovingFront();
@@ -8428,7 +8526,10 @@ static void TryLongReserveChooseTrainTrack(Train *v, TileIndex tile, Trackdir td
 					return;
 				}
 				if (!IsBuriedPortal(path.route[path.end]) && BuriedProgramFacing(path.route[path.end]) == nullptr) {
+					const auto first = path.end;
+					const auto signal = path.route[first];
 					if (ExtendBuriedAutoYieldReservation(v)) {
+						CheckShortBuriedBlock(v, first, signal);
 						FillTrainReservationLookAhead(v);
 					} else {
 						ScheduleVisibleSignalRetry(v, tile, td);
@@ -8473,7 +8574,7 @@ static void TryLongReserveChooseTrainTrack(Train *v, TileIndex tile, Trackdir td
 	}
 }
 
-static void TryLongReserveChooseTrainTrackFromReservationEnd(Train *v, bool no_reserve_vehicle_tile)
+static void TryLongReserveChooseTrainTrackFromReservationEnd(Train *v, bool no_reserve_vehicle_tile, bool passed_signal)
 {
 	/* EndLoading leaves OT_LEAVESTATION until TrainLocoHandler resolves the
 	 * next order and checks the departure direction. Lookahead refreshes may
@@ -8497,32 +8598,40 @@ static void TryLongReserveChooseTrainTrackFromReservationEnd(Train *v, bool no_r
 		orders.AdvanceOrdersFromLookahead(lookahead_state);
 
 		/* Note that this must be called before the VehicleOrderSaver destructor, above */
-		TryLongReserveChooseTrainTrack(v, origin.tile, origin.trackdir, true, lookahead_state);
+		TryLongReserveChooseTrainTrack(v, origin.tile, origin.trackdir, true, lookahead_state, passed_signal);
 	} else {
 		TryLongReserveChooseTrainTrack(v, origin.tile, origin.trackdir, true, lookahead_state);
 	}
 	if (buried_exit && (!v->lookahead || v->lookahead->reservation_end_tile != origin.tile)) MarkBuriedExitSignalsDirty(v->index);
 }
 
-/** A train without a surface lookahead may already own a signal inside
- * the current block. Return its distance only if its indication permits
+/** A train may already own a signal inside the current block, including
+ * just beyond the surface preview. Return its distance only if its indication permits
  * a long reservation when seen. Looking ahead to a future sighting only
  * schedules a retry; it never authorises a reservation. */
-static std::optional<int> BuriedLongReserveSighting(const Train *train, const auto &path, size_t index, int max_distance)
+static std::optional<int> BuriedLongReserveSighting(const Train *train, const auto &path, size_t index, int max_distance, std::optional<uint8_t> passed)
 {
-	if (!train->UsingRealisticBraking() || train->lookahead || train->cur_speed == 0 || train->reverse_distance != 0 ||
-			_settings_game.vehicle.realistic_braking_aspect_limited != TRBALM_ON || _extra_aspects == 0 ||
+	if (!train->UsingRealisticBraking() || train->cur_speed == 0 || train->reverse_distance != 0 ||
 			_settings_game.pf.path_backoff_interval == 255 || _long_reserve_disabled ||
 			train->flags.Any({VehicleRailFlag::Stuck, VehicleRailFlag::Reversing}) ||
 			(!train->current_order.IsType(OT_NOTHING) && !train->current_order.IsType(OT_GOTO_DEPOT) &&
 				!train->current_order.IsBaseStationOrder())) return std::nullopt;
 
-	if (index < path.first || index + 1 >= path.end || !path.shared.empty()) return std::nullopt;
+	if (index < path.first || index >= path.end || (index + 1 == path.end && !passed) || !path.shared.empty()) return std::nullopt;
 	const auto &here = path.route[index];
 	const Train *front = train->GetMovingFront();
-	int distance = BuriedTrackMargin(front, here);
-	if (distance > max_distance || here.direction != front->GetVehicleTrackdir() ||
-			!here.MatchesPosition(TileVirtXY(front->x_pos, front->y_pos), front->z_pos)) return std::nullopt;
+	int distance;
+	if (train->lookahead) {
+		const auto &ahead = *train->lookahead;
+		if (passed || IsTrainOnBuriedRail(front) || !LookAheadJoinsBuriedEntry(ahead, here) ||
+				BuriedSignalStyle(here) || BuriedProgramFacing(here) != nullptr) return std::nullopt;
+		distance = std::max(0, ahead.reservation_end_position - ahead.current_position) + BuriedTrackLength(here);
+	} else {
+		if (here.direction != front->GetVehicleTrackdir() ||
+				!here.MatchesPosition(TileVirtXY(front->x_pos, front->y_pos), front->z_pos)) return std::nullopt;
+		distance = BuriedTrackMargin(front, here);
+	}
+	if (distance > max_distance) return std::nullopt;
 	if (path.end < path.route.size()) {
 		const auto &stop = path.route[path.end];
 		if (IsBuriedPortal(stop) || !stop.Continues(path.route[path.end - 1]) ||
@@ -8531,9 +8640,9 @@ static std::optional<int> BuriedLongReserveSighting(const Train *train, const au
 
 	/* Stations, additional signals and disconnected sections require the
 	 * usual checks on approach. Never infer an aspect across a gap. */
-	size_t signal = path.end;
+	size_t signal = passed ? index : path.end;
 	int sighting = 0;
-	uint8_t style = 0;
+	uint8_t style = passed.value_or(0);
 	for (size_t i = index; i < path.end; ++i) {
 		if (signal == path.end && distance > max_distance) return std::nullopt;
 		const auto &step = path.route[i];
@@ -8559,17 +8668,38 @@ static std::optional<int> BuriedLongReserveSighting(const Train *train, const au
 	return sighting;
 }
 
-static void TryLongReserveAtBuriedSighting(Train *train, size_t index)
+/** Only an actual facing signal can trigger the pass retry. A short or
+ * shunt indication cannot authorise the block beyond the next head. */
+static bool AllowsSignalPassRetry(uint8_t style)
 {
-	if (!train->UsingRealisticBraking() || _settings_game.vehicle.realistic_braking_aspect_limited != TRBALM_ON) return;
+	const auto flags = GetSignalLookAheadFlags(style);
+	if (HasBit(flags, TRSLAI_NO_ASPECT_INC) || HasBit(flags, TRSLAI_NEXT_ONLY) || HasBit(flags, TRSLAI_COMBINED)) return false;
+	if (_settings_game.vehicle.realistic_braking_aspect_limited != TRBALM_ON || _extra_aspects == 0) return true;
+	TrainReservationLookAhead view{};
+	view.AddSignal(0, 0, 0, flags);
+	view.reservation_end_position = TILE_SIZE;
+	return AdvanceTrainReservationLookaheadEnd(view, 0, false) > view.reservation_end_position;
+}
+
+static void TryLongReserveAtBuriedSighting(Train *train, size_t index, bool crossed)
+{
+	if (!train->UsingRealisticBraking() || (train->lookahead && !crossed)) return;
 	const auto &claims = _underground_reservations.Claims();
 	const auto claim = claims.find(train->index);
 	if (claim == claims.end()) return;
 	const auto &path = claim->second;
 	if (index >= path.end) return;
 	const auto &here = path.route[index];
-	if (BuriedTrackMargin(train->GetMovingFront(), here) % SIGNAL_RETRY_SPACING != 0 ||
-			!BuriedLongReserveSighting(train, path, index, 24)) return;
+	/* The front crossing a real PBS head gets the same last retry as
+	 * CHANGED_LR_PBS. A portal or grade by itself has no such event. */
+	auto passed = crossed && !IsBuriedPortal(here) ? BuriedSignalStyle(here) : std::nullopt;
+	if (passed && (BuriedProgramFacing(here) != nullptr || !AllowsSignalPassRetry(*passed))) passed.reset();
+	if (train->lookahead) {
+		if (passed) TryLongReserveChooseTrainTrackFromReservationEnd(train, true, true);
+		return;
+	}
+	if ((!passed && BuriedTrackMargin(train->GetMovingFront(), here) % SIGNAL_RETRY_SPACING != 0) ||
+			!BuriedLongReserveSighting(train, path, index, 24, passed)) return;
 
 	if (path.end < path.route.size()) {
 		ExtendBuriedAutoYieldReservation(train);
@@ -15173,6 +15303,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 						}
 					}
 					if (v->vehstatus.Test(VehState::Hidden)) {
+						const bool crossed_piece = TileVirtXY(v->x_pos, v->y_pos) != gp.new_tile;
 						v->x_pos = gp.x;
 						v->y_pos = gp.y;
 						v->UpdatePosition();
@@ -15182,8 +15313,9 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 						if (v->flags.Test(VehicleRailFlag::PendingSpeedRestriction)) DecrementPendingSpeedRestrictions(v);
 						if (v->lookahead != nullptr) {
 							AdvanceLookAheadPosition(v);
-						} else if (v->IsMovingFront() && !consist->lookahead && nomove == nullptr) {
-							TryLongReserveAtBuriedSighting(consist, piece_index);
+						}
+						if (v->IsMovingFront() && nomove == nullptr && (crossed_piece || !consist->lookahead)) {
+							TryLongReserveAtBuriedSighting(consist, piece_index, crossed_piece);
 						}
 						if ((gp.x & TILE_UNIT_MASK) == TILE_SIZE / 2 && (gp.y & TILE_UNIT_MASK) == TILE_SIZE / 2 &&
 								v->z_pos % int(TILE_HEIGHT) == 0 && nomove == nullptr) {
@@ -15924,7 +16056,10 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 						{
 							/* We went past a long reserve PBS signal. Try to extend the
 							* reservation if reserving failed at another LR signal. */
-							TryLongReserveChooseTrainTrackFromReservationEnd(consist);
+							const bool passed = consist->UsingRealisticBraking() && _underground_reservations.Claims().contains(consist->index) &&
+									IsPlainRailTile(gp.new_tile) && !IsRestrictedSignal(gp.new_tile) &&
+									AllowsSignalPassRetry(GetSignalStyle(gp.new_tile, TrackdirToTrack(v->GetVehicleTrackdir())));
+							TryLongReserveChooseTrainTrackFromReservationEnd(consist, false, passed);
 							break;
 						}
 
