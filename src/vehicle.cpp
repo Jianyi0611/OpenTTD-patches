@@ -459,12 +459,20 @@ uint Vehicle::Crash(bool)
  */
 void Vehicle::UpdateIsDrawn()
 {
-	bool drawn = !(this->IsVirtualOrCarried()) && (!this->vehstatus.Test(VehState::Hidden) ||
-			(IsTransparencySet(TransparencyOption::Tunnels) &&
-				((this->type == VehicleType::Train && Train::From(this)->track == TRACK_BIT_WORMHOLE) ||
-				(this->type == VehicleType::Road && RoadVehicle::From(this)->state == RVSB_WORMHOLE))));
+	bool drawn = !this->vehstatus.Test(VehState::Hidden);
+	if (!drawn && IsTransparencySet(TransparencyOption::Tunnels)) {
+		if (this->type == VehicleType::Train) {
+			/* Underground parts retain their individual track and direction.
+			 * Use the normal shadow sprite, except inside a closed depot. */
+			const Train *part = Train::From(this);
+			drawn = part->track == TRACK_BIT_WORMHOLE ||
+					(!part->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot) && IsTrainOnBuriedRail(part));
+		} else if (this->type == VehicleType::Road) {
+			drawn = RoadVehicle::From(this)->state == RVSB_WORMHOLE;
+		}
+	}
 
-	AssignBit(this->vcache.cached_veh_flags, VCF_IS_DRAWN, drawn);
+	AssignBit(this->vcache.cached_veh_flags, VCF_IS_DRAWN, drawn && !this->IsVirtualOrCarried());
 }
 
 void UpdateAllVehiclesIsDrawn()
@@ -2227,6 +2235,15 @@ static bool IsTrainVisibleInCut(const Vehicle *v)
 	return v->z_pos >= base && v->z_pos <= base + (rail->uphill == DiagDirection::Invalid ? 0 : int(TILE_HEIGHT));
 }
 
+/** Tunnel transparency is a surface overlay. In a cutaway, only the
+ * selected tunnel layer may draw (or pick) a hidden train, in full colour. */
+static bool IsVehicleAtViewDepth(const Vehicle *v)
+{
+	if (!_underground_rail_view) return true;
+	if (v->type == VehicleType::Train && v->vehstatus.Test(VehState::Hidden)) return false;
+	return v->z_pos <= _rail_slice_level * int(TILE_HEIGHT);
+}
+
 template <bool update_vehicles>
 void ViewportAddVehiclesIntl(DrawPixelInfo *dpi)
 {
@@ -2280,7 +2297,7 @@ void ViewportAddVehiclesIntl(DrawPixelInfo *dpi)
 							t <= v->coord.bottom &&
 							r >= v->coord.left &&
 							b >= v->coord.top) {
-						if (tunnel_train || road_cut || !_underground_rail_view || v->z_pos <= _rail_slice_level * int(TILE_HEIGHT)) DoDrawVehicle(v, tunnel_train || road_cut, portal_clip);
+						if (tunnel_train || road_cut || IsVehicleAtViewDepth(v)) DoDrawVehicle(v, tunnel_train || road_cut, portal_clip);
 					}
 				}
 				v = v->hash_viewport_next;
@@ -2329,7 +2346,11 @@ void ViewportMapDrawVehicles(DrawPixelInfo *dpi, Viewport *vp)
 					const Vehicle *v = _vehicle_viewport_hash[x + y]; // already masked & 0xFFF
 
 					while (v != nullptr) {
-						if (!v->vehstatus.Any({VehState::Hidden, VehState::Unclickable}) && (v->type != VehicleType::Effect)) {
+						/* Buried cars become hidden at the tile boundary, before reaching
+						 * the native tunnel mask. Match the sprite pass at either mouth
+						 * and in the selected cutaway, without changing simulation flags. */
+						if (v->type != VehicleType::Effect && !v->vehstatus.Test(VehState::Unclickable) &&
+								(!v->vehstatus.Test(VehState::Hidden) || GetTrainPortalClip(v) != nullptr || IsTrainVisibleInCut(v))) {
 							Point pt = { v->coord.left, v->coord.top };
 							if (pt.x >= l && pt.x < r && pt.y >= t && pt.y < b) {
 								const int pixel_x = UnScaleByZoomLower(pt.x - l, dpi->zoom);
@@ -2401,7 +2422,7 @@ Vehicle *CheckClickOnVehicle(const Viewport *vp, int x, int y)
 				const SubSprite *portal_clip = GetTrainPortalClip(v);
 				if (!v->vehstatus.Test(VehState::Unclickable) &&
 					((IsRoadVehicleVisibleInCut(v) || v->type != VehicleType::Road || RoadVehicle::From(v)->buried_level == INT16_MIN) &&
-					(portal_clip != nullptr || IsTrainVisibleInCut(v) || IsRoadVehicleVisibleInCut(v) || (v->IsDrawn() && (!_underground_rail_view || v->z_pos <= _rail_slice_level * int(TILE_HEIGHT))))) &&
+					(portal_clip != nullptr || IsTrainVisibleInCut(v) || IsRoadVehicleVisibleInCut(v) || (v->IsDrawn() && IsVehicleAtViewDepth(v)))) &&
 					x >= v->coord.left && x <= v->coord.right &&
 					y >= v->coord.top && y <= v->coord.bottom) {
 
