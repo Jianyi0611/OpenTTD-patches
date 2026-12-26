@@ -8318,6 +8318,12 @@ static std::optional<bool> BuriedLongReserveDecision(const Train *train, const a
 				!here.MatchesPosition(TileVirtXY(front->x_pos, front->y_pos), front->z_pos)) return std::nullopt;
 		view.cached_zpos = front->z_pos;
 		view.reservation_end_position = BuriedTrackMargin(front, here) - BuriedTrackLength(here);
+		/* Without a native preview, start with the same last indication as
+		 * the braking and exit previews. It can still cover the next block
+		 * after leaving the signal tile, but cannot cross a gap in the route. */
+		if (_settings_game.vehicle.realistic_braking_aspect_limited == TRBALM_ON && _extra_aspects != 0) {
+			AddPreviousBuriedSignal(view, path.route.data(), &here, view.reservation_end_position);
+		}
 	}
 
 	bool added_signal = false;

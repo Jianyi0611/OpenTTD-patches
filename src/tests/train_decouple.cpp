@@ -9808,6 +9808,46 @@ TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried train held at its last rese
 	CHECK(moving->flags.Test(VehicleRailFlag::Stuck) == stuck);
 }
 
+TEST_CASE_METHOD(BuriedTrainMovementFixture, "PBS - retain the previous underground indication on a braking-distance retry", "[buried-signal-history]")
+{
+	enum class Indication { Normal, Short, Opposite, Missing, Occupied };
+	const auto indication = GENERATE(Indication::Normal, Indication::Short, Indication::Opposite, Indication::Missing, Indication::Occupied);
+	CAPTURE(indication);
+	AutoRestoreBackup expert(_settings_game.vehicle.realistic_braking_aspect_limited, static_cast<uint8_t>(TRBALM_ON));
+	AutoRestoreBackup<uint8_t> aspects(_extra_aspects, 2);
+	AutoRestoreBackup<uint8_t> distance(_default_signal_style_lookahead_extra_aspects, indication == Indication::Short ? 0 : 2);
+	AutoRestoreBackup<uint8_t> backoff(_settings_game.pf.path_backoff_interval, 20);
+	const auto here = PlaceBuried(moving, 24, TILE_SIZE / 2);
+	const auto label = _buried_tracks.at({level, here}).label;
+	std::vector<UndergroundRouteStep> route;
+	for (uint i = 20; i <= 33; ++i) {
+		const auto tile = TileXY(i, 10);
+		auto &rail = _buried_tracks.emplace(std::pair{int(level), tile}, BuriedTrack{tile, level, label, TRACK_BIT_X, _current_company.base()}).first->second;
+		if (i == 21 && indication != Indication::Missing) {
+			rail.signals = TrackdirToTrackdirBits(indication == Indication::Opposite ? TRACKDIR_X_NE : TRACKDIR_X_SW);
+		}
+		if (i >= 28) rail.signals = TrackdirToTrackdirBits(TRACKDIR_X_SW);
+		route.push_back({tile, TRACKDIR_X_SW, level, level});
+	}
+	REQUIRE(_underground_reservations.ReleaseThrough(moving->index, 1));
+	REQUIRE(_underground_reservations.Restore(moving->index, route, 0, 8));
+	if (indication == Indication::Occupied) PlaceBuried(waiting, 28, TILE_SIZE - 1);
+	moving->current_order.Free();
+	moving->tcache.cached_tflags |= TCF_RL_BRAKING;
+	moving->cur_speed = moving->vcache.cached_max_speed = moving->gcache.cached_max_track_speed = 80;
+	moving->tcache.cached_max_curve_speed = 80;
+	moving->tcache.cached_deceleration = moving->tcache.cached_uncapped_decel = 40;
+	moving->tick_counter = 16;
+	REQUIRE(moving->lookahead == nullptr);
+	REQUIRE(moving->Tick());
+	const auto &claims = _underground_reservations.Claims();
+	const auto &claim = claims.at(moving->index);
+	/* The next head is outside the 24-pixel sighting range. Only the
+	 * directed indication at 21 can authorise these two extra blocks. */
+	CHECK(claim.end == (indication == Indication::Normal ? 10 : 8));
+	if (indication == Indication::Occupied) CHECK(claims.at(waiting->index).end == 1);
+}
+
 TEST_CASE_METHOD(BuriedTrainMovementFixture, "PBS - renew several short blocks at an interior signal", "[buried-short-blocks]")
 {
 	/* Start just before a visible indication. Several short blocks are
