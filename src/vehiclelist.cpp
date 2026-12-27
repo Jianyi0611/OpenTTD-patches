@@ -9,6 +9,7 @@
 
 #include "stdafx.h"
 #include "train.h"
+#include "buried_rail_depot.h"
 #include "vehicle_func.h"
 #include "vehiclelist.h"
 #include "vehiclelist_func.h"
@@ -17,6 +18,9 @@
 #include "core/serialisation.hpp"
 
 #include "underground_rail.h"
+#include "underground_road.h"
+#include "roadveh.h"
+#include "depot_base.h"
 #include "safeguards.h"
 
 /**
@@ -74,9 +78,10 @@ void VehicleListIdentifier::fmt_format_value(format_target &output) const
  * @param tile    The tile the depot is located on
  * @param engines Pointer to list to add vehicles to
  * @param wagons  Pointer to list to add wagons to (can be nullptr)
+ * @param buried Underground workshop to select, or nullptr for the surface.
  * @param individual_wagons If true add every wagon to \a wagons which is not attached to an engine. If false only add the first wagon of every row.
  */
-void BuildDepotVehicleList(VehicleType type, TileIndex tile, VehicleList *engines, VehicleList *wagons, bool individual_wagons, int16_t buried_level)
+static void CollectDepotVehicles(VehicleType type, TileIndex tile, VehicleList *engines, VehicleList *wagons, bool individual_wagons, const Depot *buried)
 {
 	engines->clear();
 	if (wagons != nullptr && wagons != engines) wagons->clear();
@@ -86,17 +91,53 @@ void BuildDepotVehicleList(VehicleType type, TileIndex tile, VehicleList *engine
 
 		if (type == VehicleType::Train) {
 			const Train *t = Train::From(v);
-			const auto *depot = t->GetBuriedDepot();
-			if ((depot == nullptr ? INT16_MIN : depot->level) != buried_level) continue;
+			if (t->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot) != (buried != nullptr)) continue;
+			if (buried != nullptr && GetShelteredBuriedRailDepot(*t) != buried) continue;
 			if (wagons != nullptr && t->First()->IsFreeWagon()) {
 				/* A free parts-first unit has an articulated physical head. */
 				if (individual_wagons ? (!t->IsArticulatedPart() && !t->IsRearDualheaded()) : t == t->First()) wagons->push_back(t);
+				continue;
+			}
+		} else if (type == VehicleType::Road) {
+			const RoadVehicle *rv = RoadVehicle::From(v);
+			if (buried != nullptr) {
+				if (GetShelteredBuriedRoadDepot(*rv) != buried) continue;
+			} else if (rv->buried_level != INT16_MIN) {
 				continue;
 			}
 		}
 
 		if (v->IsMovingFront()) engines->push_back(v->Primary());
 	}
+}
+
+void BuildDepotVehicleList(VehicleType type, TileIndex tile, VehicleList *engines, VehicleList *wagons, bool individual_wagons)
+{
+	CollectDepotVehicles(type, tile, engines, wagons, individual_wagons, nullptr);
+}
+
+void BuildRailDepotVehicleList(const RailDepotIdentity &identity, VehicleList *engines, VehicleList *wagons, bool individual_wagons)
+{
+	/* A window can outlive its depot. Never fall back to another layer. */
+	if (ResolveRailDepotIdentity(identity.tile, identity.level) != identity) {
+		engines->clear();
+		if (wagons != nullptr) wagons->clear();
+		return;
+	}
+	const auto *buried = identity.level ? FindBuriedRailDepot(identity.tile, *identity.level) : nullptr;
+	CollectDepotVehicles(VehicleType::Train, identity.tile, engines, wagons, individual_wagons, buried);
+}
+
+void BuildBuriedDepotVehicleList(const Depot &depot, VehicleList *engines, VehicleList *wagons, bool individual_wagons)
+{
+	const bool valid = depot.IsBuried() &&
+			(FindBuriedRailDepot(depot.xy, depot.buried_level) == &depot || FindBuriedRoadDepot(depot.xy, depot.buried_level) == &depot);
+	if (!valid) {
+		engines->clear();
+		if (wagons != nullptr) wagons->clear();
+		return;
+	}
+	CollectDepotVehicles(GetDepotVehicleType(depot), depot.xy, engines, wagons, individual_wagons, &depot);
 }
 
 /** Cargo filter functions */

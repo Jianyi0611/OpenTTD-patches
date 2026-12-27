@@ -28,6 +28,7 @@
 #include "station_base.h"
 #include "bridge_map.h"
 #include "depot_base.h"
+#include "buried_rail_depot.h"
 #include "external_city.h"
 #include "depot_map.h"
 #include "roadveh_transport.h"
@@ -3111,7 +3112,9 @@ void DrawOrderString(const Vehicle *v, const Order *order, int order_index, int 
 			VehicleType dvt = v != nullptr ? v->type : VehicleType::Train;
 			if (v == nullptr) {
 				const Depot *dep = Depot::GetIfValid(order->GetDestination().ToDepotID());
-				if (dep != nullptr) {
+				if (dep != nullptr && dep->IsBuried()) {
+					dvt = GetDepotVehicleType(*dep);
+				} else if (dep != nullptr && !dep->IsBuried()) {
 					TileIndex dt = dep->xy;
 					if (IsHangarTile(dt))               dvt = VehicleType::Aircraft;
 					else if (IsShipDepotTile(dt))       dvt = VehicleType::Ship;
@@ -3779,6 +3782,13 @@ void DrawOrderString(const Vehicle *v, const Order *order, int order_index, int 
 	}
 }
 
+static void MakeBuriedDepotOrder(Order &order, const Depot &depot)
+{
+	order.MakeGoToDepot(depot.index, {OrderDepotTypeFlag::PartOfOrders},
+			(_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) ? ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS : ONSF_STOP_EVERYWHERE);
+	if (_ctrl_pressed) order.SetDepotOrderType({OrderDepotTypeFlag::PartOfOrders, OrderDepotTypeFlag::Service});
+}
+
 /**
  * Get the order command a vehicle can do in a given tile.
  * @param v Vehicle involved.
@@ -3812,25 +3822,38 @@ static Order GetOrderCmdFromTile(const Vehicle *v, TileIndex tile, bool select_d
 	if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
 		if (v->type == VehicleType::Train) {
 			auto it = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+			if (it != _buried_tracks.end() && it->second.IsDepot()) {
+				const auto *depot = GetBuriedRailDepot(tile, it->second.level);
+				if (depot != nullptr && IsInfraUsageAllowed(v->type, v->owner, GetDepotOwner(*depot))) MakeBuriedDepotOrder(order, *depot);
+				return order;
+			}
 			if (it != _buried_tracks.end() && it->second.facility != UINT16_MAX) {
 				const StationID id{it->second.facility};
 				if (!IsInfraUsageAllowed(v->type, v->owner, BaseStation::Get(id)->owner)) return order;
-				if (Waypoint::IsValidID(id) && !it->second.IsMaintenanceDepot()) return MakeRailWaypointOrder(id);
-				if (Waypoint::IsValidID(id)) order.MakeGoToWaypoint(id);
-				else {
-					order.MakeGoToStation(id);
-					if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
-					/* Match the surface station path: the configured default
-					 * applies to buried stations too, not just NearEnd. */
-					order.SetStopLocation(_settings_client.gui.stop_location);
-				}
+				if (Waypoint::IsValidID(id)) return MakeRailWaypointOrder(id);
+				order.MakeGoToStation(id);
+				if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
+				/* Match the surface station path: the configured default
+				 * applies to buried stations too, not just NearEnd. */
+				order.SetStopLocation(_settings_client.gui.stop_location);
 				if (_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
 				return order;
 			}
 			return order;
 		}
 		if (v->type == VehicleType::Road) {
-			const StationID id = GetBuriedRoadStationAt(tile, GetUndergroundGround(_rail_slice_level, tile).second);
+			const int ground = GetUndergroundGround(_rail_slice_level, tile).second;
+			const auto road = FindBuriedRoadTile(ground, tile);
+			if (road != _buried_roads.end() && road->second.IsDepot()) {
+				const auto *depot = FindBuriedRoadDepot(tile, road->second.level);
+				if (depot != nullptr && IsInfraUsageAllowed(v->type, v->owner, GetDepotOwner(*depot)) &&
+						road->second.roadtype < ROADTYPE_END &&
+						RoadVehicle::From(v)->compatible_roadtypes.Test(static_cast<RoadType>(road->second.roadtype))) {
+					MakeBuriedDepotOrder(order, *depot);
+				}
+				return order;
+			}
+			const StationID id = GetBuriedRoadStationAt(tile, ground);
 			if (id == StationID::Invalid()) return order;
 			if (!IsInfraUsageAllowed(v->type, v->owner, Station::Get(id)->owner)) return order;
 			order.MakeGoToStation(id);
@@ -3954,6 +3977,11 @@ static Order GetOrderCmdFromTileStandalone(TileIndex tile, bool select_deck = fa
 	Order order;
 	if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
 		auto it = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+		if (it != _buried_tracks.end() && it->second.IsDepot()) {
+			const auto *depot = GetBuriedRailDepot(tile, it->second.level);
+			if (depot != nullptr) MakeBuriedDepotOrder(order, *depot);
+			return order;
+		}
 		if (it != _buried_tracks.end() && it->second.facility != UINT16_MAX) {
 			const StationID id{it->second.facility};
 			if (Waypoint::IsValidID(id)) order.MakeGoToWaypoint(id);
@@ -3967,7 +3995,14 @@ static Order GetOrderCmdFromTileStandalone(TileIndex tile, bool select_deck = fa
 			if (_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
 			return order;
 		}
-		const StationID road_id = GetBuriedRoadStationAt(tile, GetUndergroundGround(_rail_slice_level, tile).second);
+		const int ground = GetUndergroundGround(_rail_slice_level, tile).second;
+		const auto buried_road = FindBuriedRoadTile(ground, tile);
+		if (buried_road != _buried_roads.end() && buried_road->second.IsDepot()) {
+			const auto *depot = FindBuriedRoadDepot(tile, buried_road->second.level);
+			if (depot != nullptr) MakeBuriedDepotOrder(order, *depot);
+			return order;
+		}
+		const StationID road_id = GetBuriedRoadStationAt(tile, ground);
 		if (road_id != StationID::Invalid()) {
 			order.MakeGoToStation(road_id);
 			if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
@@ -8143,24 +8178,34 @@ public:
 				}
 			}
 		} else if (this->goto_type == OPOS_COUPLE_STATION || this->goto_type == OPOS_WAIT_COUPLE_STATION) {
-			if (IsTileType(tile, TileType::Station) || IsTileType(tile, TileType::Industry)) {
-				const Station *st = nullptr;
+			const Station *st = nullptr;
 
-				if (IsTileType(tile, TileType::Station)) {
+			if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
+				/* In the cut view the surface tile says nothing about the buried station. */
+				auto it = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+				if (it != _buried_tracks.end() && it->second.facility != UINT16_MAX) {
+					const StationID id{it->second.facility};
+					if (Station::IsValidID(id)) st = Station::Get(id);
+				}
+			} else {
+				/* A platform on a bridge deck is not a station tile, so look it up before the tile. */
+				st = GetBridgePlatform(tile);
+				if (st == nullptr) st = GetBridgePlatformByRamp(tile);
+				if (st == nullptr && IsTileType(tile, TileType::Station)) {
 					/* Waypoints and buoys are station tiles but not stations: resolving them with
 					 * Station::GetByTile would pick whatever station has the same index. */
 					if (!IsRailWaypointTile(tile) && !IsRoadWaypointTile(tile) && !IsBuoyTile(tile)) st = Station::GetByTile(tile);
-				} else {
+				} else if (st == nullptr && IsTileType(tile, TileType::Industry)) {
 					const Industry *in = Industry::GetByTile(tile);
 					st = in->neutral_station;
 				}
-				/* A train can only travel to, or couple at, a station it can actually reach on rails. */
-				if (st != nullptr && st->train_station.tile != INVALID_TILE && (this->HasVehicle() ? IsInfraUsageAllowed(this->vehicle->type, this->vehicle->owner, st->owner) : true)) {
-					/* Encoded as station ID + 1; 0 clears the entry. */
-					const ModifyOrderFlags mof = this->goto_type == OPOS_WAIT_COUPLE_STATION ? MOF_WAIT_COUPLE_STATION : MOF_COUPLE_STATION;
-					if (this->ModifyOrder(this->OrderGetSel(), mof, st->index.base() + 1)) {
-						ResetObjectToPlace();
-					}
+			}
+			/* A train can only travel to, or couple at, a station it can actually reach on rails. */
+			if (st != nullptr && st->train_station.tile != INVALID_TILE && (this->HasVehicle() ? IsInfraUsageAllowed(this->vehicle->type, this->vehicle->owner, st->owner) : true)) {
+				/* Encoded as station ID + 1; 0 clears the entry. */
+				const ModifyOrderFlags mof = this->goto_type == OPOS_WAIT_COUPLE_STATION ? MOF_WAIT_COUPLE_STATION : MOF_COUPLE_STATION;
+				if (this->ModifyOrder(this->OrderGetSel(), mof, st->index.base() + 1)) {
+					ResetObjectToPlace();
 				}
 			}
 		} else if (this->goto_type == OPOS_DEPARTURE_VIA) {

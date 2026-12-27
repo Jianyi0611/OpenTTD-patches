@@ -414,6 +414,7 @@ struct GUISettings : public TimeSettings {
 	bool        station_dragdrop;                                ///< whether drag and drop is enabled for stations
 	bool        station_show_coverage;                           ///< whether to highlight coverage area
 	bool        persistent_buildingtools;                        ///< keep the building tools active after usage
+	bool        allow_legacy_rail_tunnels;                       ///< Client-side: a surface click builds a native rail tunnel instead of a portal
 	bool   blueprint_paste_rail;             ///< Blueprint patch: paste rail transport infrastructure
 	bool   blueprint_paste_road;             ///< Blueprint patch: paste road transport infrastructure
 	bool   blueprint_paste_water;            ///< Blueprint patch: paste water transport infrastructure
@@ -607,6 +608,9 @@ struct NetworkSettings {
 	uint16_t      max_password_time;                      ///< maximum amount of time, in game ticks, a client may take to enter the password
 	uint16_t      max_lag_time;                           ///< maximum amount of time, in game ticks, a client may be lagging behind the server
 	bool        pause_on_join;                            ///< pause the game when people join
+	bool        adaptive_speed;                           ///< slow down the server to the speed of the active clients
+	uint8_t       min_server_speed;                       ///< minimum server speed in percent when adapting to clients
+	uint8_t       max_server_speed;                       ///< maximum server speed in percent
 	uint16_t      server_port;                            ///< port the server listens on
 	uint16_t      server_admin_port;                      ///< port the server listens on for the admin network
 	bool        server_admin_chat;                        ///< allow private chat for the server to be distributed to the admin network
@@ -729,7 +733,6 @@ struct ConstructionSettings {
 	uint16_t maximum_signal_evaluations;     ///< maximum number of programmable pre-signals which may be evaluated in one pass
 	bool     enable_build_river;             ///< enable building rivers in-game
 	bool     enable_remove_water;            ///< enable removing sea and rivers in-game
-	bool     allow_legacy_rail_tunnels;      ///< Allow explicit use of the native railway tunnel command.
 	bool     chunnel;                        ///< allow construction of tunnels under water
 	bool     allow_grf_objects_under_bridges;///< allow all NewGRF objects under bridges
 	bool     allow_stations_under_bridges;   ///< allow NewGRF rail station/waypoint tiles that do not specify clearance under bridges
@@ -988,6 +991,11 @@ struct OldEconomySettings {
 	int16_t  industry_cargo_scale_factor;    ///< scaled power-of-two multiplier for primary industry generation. May be negative.
 };
 
+enum class PassengerFareSpeedMode : uint8_t {
+	Sqrt = 0,   ///< Scale fare by the square root of speed ratio.
+	Linear = 1, ///< Scale fare linearly with speed ratio.
+};
+
 struct LinkGraphSettings {
 	uint16_t recalc_time;                               ///< time (in days) for recalculating each link graph component.
 	uint16_t recalc_interval;                           ///< time (in days) between subsequent checks for link graphs to be calculated.
@@ -1006,7 +1014,13 @@ struct LinkGraphSettings {
 	uint8_t demand_distance;                            ///< influence of distance between stations on the demand function
 	uint8_t short_path_saturation;                      ///< percentage up to which short paths are saturated before saturating most capacious paths
 		uint16_t aircraft_link_scale;                       ///< scale effective distance of aircraft links
-		uint8_t fare_late_factor;                           ///< factor applied to passenger fare lateness penalty
+			uint8_t fare_late_factor;                           ///< factor applied to passenger fare lateness penalty
+		uint16_t fare_reference_ticks;                      ///< reference travel ticks per tile for passenger fares
+		PassengerFareSpeedMode fare_speed_mode;             ///< speed scaling mode for passenger fares
+		uint16_t fare_decay_distance;                       ///< distance threshold after which marginal fare decays; 0 disables
+		uint8_t fare_decay_rate;                            ///< percentage reduction applied to distance beyond fare_decay_distance; 0 disables
+		uint8_t passenger_leave_factor;                     ///< percent of passengers leaving a crowded station per rating cycle; 0 disables
+	uint32_t passenger_leave_capacity;                  ///< passengers a station holds before they start leaving
 
 
 	inline DistributionType GetDistributionType(CargoType cargo) const

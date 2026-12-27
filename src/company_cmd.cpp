@@ -12,6 +12,7 @@
 #include "company_cmd.h"
 #include "company_func.h"
 #include "order_func.h"
+#include "passenger_journey.h"
 #include "company_gui.h"
 #include "town.h"
 #include "news_func.h"
@@ -1230,7 +1231,11 @@ static CommandCost ApplyTariff(DoCommandFlags flags, Company &company, Vehicle *
 	if (changed == target) return CommandCost();
 	if (flags.Test(DoCommandFlag::Execute)) {
 		target = changed;
-		for (Station *st : Station::Iterate()) st->passenger_routes.clear();
+		for (Station *st : Station::Iterate()) {
+			st->passenger_routes.clear();
+			st->passenger_misses.clear();
+		}
+		PassengerServices::ClearTickTimetable();
 		MarkWholeScreenDirty();
 	}
 	return CommandCost();
@@ -1263,6 +1268,7 @@ CommandCost CmdManageFareTemplate(DoCommandFlags flags, OrderListID id, bool sav
 			item.name = name;
 			item.Capture(plan->passenger_tariff, company->passenger_tariff);
 			for (Station *st : Station::Iterate()) st->passenger_routes.clear();
+			PassengerServices::ClearTickTimetable();
 			InvalidateWindowClassesData(WindowClass::PassengerTariff);
 		}
 		return CommandCost();
@@ -1302,7 +1308,11 @@ CommandCost CmdCompanyFareTemplate(DoCommandFlags flags, uint16_t id, uint8_t ac
 	rates.values[PassengerTariff::PerTile] = value ? value : company->passenger_tariff.Get(PassengerTariff::PerTile, company->passenger_tariff) + 1;
 	if (flags.Test(DoCommandFlag::Execute)) {
 		item.Capture(rates, company->passenger_tariff);
-		for (Station *st : Station::Iterate()) st->passenger_routes.clear();
+		for (Station *st : Station::Iterate()) {
+			st->passenger_routes.clear();
+			st->passenger_misses.clear();
+		}
+		PassengerServices::ClearTickTimetable();
 		MarkWholeScreenDirty();
 	}
 	return CommandCost();

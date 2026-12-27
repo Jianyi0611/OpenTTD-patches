@@ -19,6 +19,7 @@
 #include "vehicle_gui.h"
 #include "cargotype.h"
 #include "station_gui.h"
+#include "rail_platform_geometry.h"
 #include "strings_func.h"
 #include "string_func.h"
 #include "window_func.h"
@@ -111,12 +112,29 @@ int DrawStationCoverageAreaText(const Rect &r, StationCoverageType sct, int rad,
 {
 	TileIndex tile = TileVirtXY(_thd.pos.x, _thd.pos.y);
 	CargoTypes cargo_mask{};
-	if (_thd.drawstyle == HT_RECT && tile < Map::Size()) {
+	const bool line = (_thd.drawstyle & HT_DRAG_MASK) == HT_LINE && _thd.select_proc == DDSP_DIAGONAL_STATION;
+	BitmapTileArea coverage;
+	int width = _thd.size.x / TILE_SIZE;
+	int height = _thd.size.y / TILE_SIZE;
+	if (line && _thd.selend.x != -1) {
+		const TileIndex start = TileVirtXY(_thd.selstart.x, _thd.selstart.y);
+		const TileIndex end = TileVirtXY(_thd.selend.x, _thd.selend.y);
+		const auto pieces = GetDiagonalStationDrag(start, end, static_cast<Track>(_thd.drawstyle & HT_DIR_MASK));
+		if (!pieces.empty()) {
+			coverage.Initialize(TileArea(start, end).Expand(rad));
+			for (const auto &piece : pieces) coverage.SetTiles(TileArea(piece.tile, 1, 1).Expand(rad));
+			tile = coverage.tile;
+			width = coverage.w;
+			height = coverage.h;
+			rad = 0;
+		}
+	}
+	if ((_thd.drawstyle == HT_RECT && tile < Map::Size()) || !coverage.IsEmpty()) {
 		CargoArray cargoes{};
 		if (supplies) {
-			cargoes = GetProductionAroundTiles(tile, _thd.size.x / TILE_SIZE, _thd.size.y / TILE_SIZE, rad);
+			cargoes = GetProductionAroundTiles(tile, width, height, rad, line ? &coverage : nullptr);
 		} else {
-			cargoes = GetAcceptanceAroundTiles(tile, _thd.size.x / TILE_SIZE, _thd.size.y / TILE_SIZE, rad).first;
+			cargoes = GetAcceptanceAroundTiles(tile, width, height, rad, line ? &coverage : nullptr).first;
 		}
 
 		/* Convert cargo counts to a set of cargo bits, and draw the result. */
@@ -1362,6 +1380,59 @@ bool CargoSorter::SortStation(StationID st1, StationID st2) const
 	}
 }
 
+/** Resolve an order's passenger stop. Defined in passenger_journey.cpp. */
+StationID PassengerStop(const Order &order);
+
+/** Forecast calls for a vehicle using the GUI-only plan cache, applying the
+ * same visibility rules as PassengerServices::ForecastService() so GUI reads
+ * never touch the simulation's shared caches. */
+static std::optional<std::vector<PassengerForecastCall>> IsolatedPassengerCalls(const Vehicle &vehicle, CargoType cargo)
+{
+	if (!vehicle.IsPrimaryVehicle() || vehicle.vehstatus.Any({VehState::Stopped, VehState::Crashed}) ||
+			vehicle.cur_real_order_index >= vehicle.GetNumOrders()) return std::nullopt;
+	bool capacity = false;
+	for (const Vehicle *part = vehicle.First(); part != nullptr; part = part->Next()) {
+		if (part->cargo_type == cargo && part->cargo_cap != 0) {
+			capacity = true;
+			break;
+		}
+	}
+	if (!capacity) return std::nullopt;
+	auto forecast = ForecastPassengerVehicle(vehicle, cargo, true, 3);
+	if (!forecast) return std::nullopt;
+	auto calls = std::move(forecast->calls);
+	const uint count = std::max<uint>(1, vehicle.GetNumOrders());
+	for (auto it = calls.begin(); it != calls.end(); ++it) {
+		const Station *station = Station::GetIfValid(it->station);
+		if (station == nullptr) {
+			calls.erase(it, calls.end());
+			break;
+		}
+		if (it->board && (it->section >= 2 * count ||
+				(!station->IsExternalMarket() && station->owner == OWNER_NONE && station->town->exclusive_counter != 0 &&
+				station->town->exclusivity != vehicle.owner))) {
+			it->board = false;
+		}
+		it->visit = static_cast<uint8_t>(std::min<uint>(it->section / count, 2));
+	}
+	return calls;
+}
+
+/** GUI-side replacement for PassengerServices::DepartureDelay() using the isolated cache. */
+static std::optional<int64_t> IsolatedDepartureDelay(const Vehicle *train, StationID station, VehicleOrderID order, uint8_t visit)
+{
+	const CargoType cargo = GetCargoTypeByLabel(CT_PASSENGERS);
+	if (train == nullptr || cargo == INVALID_CARGO || order >= train->GetNumOrders()) return std::nullopt;
+	const Order *boarding = train->GetOrder(order);
+	if (PassengerStop(*boarding) != station || IsFullLoadOrderLoadType(boarding->GetCargoLoadType(cargo))) return std::nullopt;
+	auto calls = IsolatedPassengerCalls(*train, cargo);
+	if (!calls) return std::nullopt;
+	for (const PassengerForecastCall &call : *calls) {
+		if (call.station == station && call.order == order && call.visit == visit && call.board && call.timed) return call.departure;
+	}
+	return std::nullopt;
+}
+
 /**
  * The StationView window
  */
@@ -1653,7 +1724,7 @@ struct StationViewWindow : public Window {
 	void BuildServiceRows(CargoType cargo, const StationCargoList &packets)
 	{
 		std::array<ServiceNode, 4> sections;
-		PassengerServices::ReplayCache boarding_numbers;
+		PassengerServices::ReplayCache boarding_numbers(true);
 		struct BookedCall {
 			std::vector<const CargoPacket *> packets;
 			const PassengerTicket *number_source = nullptr;
@@ -1898,7 +1969,7 @@ struct StationViewWindow : public Window {
 			if (it == this->journey_rows.begin()) return false;
 			--it;
 			if (pt.y >= it->first + static_cast<int>(this->line_height)) return false;
-			const PassengerJourney choice = PassengerServices().Choose(StationID(this->window_number), it->second);
+				const PassengerJourney choice = PassengerServices(nullptr, true).Choose(StationID(this->window_number), it->second);
 			if (choice.train == VehicleID::Invalid() || choice.arrival < 0) {
 				GuiShowTooltips(this, GetEncodedString(STR_PASSENGER_JOURNEY_UNKNOWN), close_cond);
 			} else {
@@ -2435,7 +2506,7 @@ struct StationViewWindow : public Window {
 						std::string label = row.label;
 						if (departure && row.count != 0) {
 							const auto &key = row.path.back();
-							auto delay = row.untimed ? std::nullopt : PassengerServices::DepartureDelay(Vehicle::GetIfValid(key.train), StationID{static_cast<uint16_t>(this->window_number)}, key.call, key.visit);
+							auto delay = row.untimed ? std::nullopt : IsolatedDepartureDelay(Vehicle::GetIfValid(key.train), StationID{static_cast<uint16_t>(this->window_number)}, key.call, key.visit);
 							label += delay ? GetString(STR_PASSENGER_LIST_DEPARTURE, STR_JUST_TT_TIME, _state_ticks + *delay) : GetString(STR_PASSENGER_SERVICE_TIME_PENDING);
 						}
 						if (name.left <= name.right) DrawString(name.left, name.right, y + text_y_offset, label);
@@ -2973,7 +3044,7 @@ static void AddNearbyStation(TileIndex tile, TileArea *ctx)
  * @tparam T the station filter type, for stations to look for
  */
 template <class T>
-static void FindStationsNearby(TileArea ta, bool distant_join, int16_t level, TileIndex bridge_ramp)
+static void FindStationsNearby(TileArea ta, bool distant_join, int16_t level, TileIndex bridge_ramp, std::span<const RailPlatformPosition> pieces = {})
 {
 	TileArea ctx = ta;
 
@@ -2991,8 +3062,15 @@ static void FindStationsNearby(TileArea ta, bool distant_join, int16_t level, Ti
 	}
 
 	if (level != INT16_MIN) {
+		if (!distant_join) {
+			for (const auto id : GetAdjacentBuriedFacilities(ta, level, _local_company, T::IsWaypoint(), pieces)) {
+				auto *st = BaseStation::Get(id);
+				if (T::IsValidBaseStation(st) && st->rect.BeforeAddRect(ta.tile, ta.w, ta.h, StationRect::ADD_TEST).Succeeded()) _stations_nearby_list.push_back(id);
+			}
+			return;
+		}
 		for (auto *st : BaseStation::Iterate()) {
-			if (!T::IsValidBaseStation(st) || IsUndergroundMaintenanceDepot(st->index)) continue;
+			if (!T::IsValidBaseStation(st)) continue;
 			if (Waypoint::IsExpected(st) && Waypoint::From(st)->bridge_ramp != INVALID_TILE) continue;
 			if (st->owner != _local_company || !st->IsInUse()) continue;
 			if (st->rect.BeforeAddRect(ta.tile, ta.w, ta.h, StationRect::ADD_TEST).Succeeded()) _stations_nearby_list.push_back(st->index);
@@ -3058,12 +3136,13 @@ struct SelectStationWindow : Window {
 	TileIndex bridge_ramp;
 	StationPickerCmdProc select_station_proc{};
 	TileArea area{}; ///< Location of new station
+	std::vector<RailPlatformPosition> pieces; ///< Actual footprint of a buried diagonal drag.
 	Scrollbar *vscroll = nullptr;
 
-	SelectStationWindow(WindowDesc &desc, TileArea ta, StationPickerCmdProc&& proc, int16_t level, TileIndex bridge_ramp) :
+	SelectStationWindow(WindowDesc &desc, TileArea ta, StationPickerCmdProc&& proc, int16_t level, TileIndex bridge_ramp, std::span<const RailPlatformPosition> pieces) :
 		Window(desc), level(level), bridge_ramp(bridge_ramp),
 		select_station_proc(std::move(proc)),
-		area(ta)
+		area(ta), pieces(pieces.begin(), pieces.end())
 	{
 		this->invalidation_policy = WindowInvalidationPolicy::QueueSingle;
 		this->CreateNestedTree();
@@ -3158,7 +3237,8 @@ struct SelectStationWindow : Window {
 	void OnInvalidateData([[maybe_unused]] int data = 0, [[maybe_unused]] bool gui_scope = true) override
 	{
 		if (!gui_scope) return;
-		FindStationsNearby<T>(this->area, true, this->level, this->bridge_ramp);
+		const bool distant = this->level == INT16_MIN || _settings_game.station.distant_join_stations;
+		FindStationsNearby<T>(this->area, distant, this->level, this->bridge_ramp, this->pieces);
 		this->vscroll->SetCount(_stations_nearby_list.size());
 		this->SetDirty();
 	}
@@ -3190,10 +3270,10 @@ static WindowDesc _select_station_desc(__FILE__, __LINE__,
  * @param proc Callback to check whether we can build.
  * @return whether we need to show the station selection window.
  */
-static bool StationJoinerNeeded(const StationPickerCmdProc &proc)
+static bool StationJoinerNeeded(const StationPickerCmdProc &proc, bool buried)
 {
-	/* Only show selection if distant join is enabled in the settings */
-	if (!_settings_game.station.distant_join_stations) return false;
+	/* On a cut plane, a picker may still select a touching facility. */
+	if (!buried && !_settings_game.station.distant_join_stations) return false;
 
 	/* If a window is already opened and we didn't ctrl-click,
 	 * return true (i.e. just flash the old window) */
@@ -3218,15 +3298,18 @@ static bool StationJoinerNeeded(const StationPickerCmdProc &proc)
  * @tparam T the class to find stations for
  */
 template <class T>
-void ShowSelectBaseStationIfNeeded(TileArea ta, StationPickerCmdProc&& proc, int16_t level = INT16_MIN, TileIndex bridge_ramp = INVALID_TILE)
+void ShowSelectBaseStationIfNeeded(TileArea ta, StationPickerCmdProc&& proc, int16_t level = INT16_MIN, TileIndex bridge_ramp = INVALID_TILE, std::span<const RailPlatformPosition> pieces = {})
 {
-	if (StationJoinerNeeded(proc)) {
-		if (!_settings_client.gui.persistent_buildingtools) ResetObjectToPlace();
-		FindStationsNearby<T>(ta, false, level, bridge_ramp);
-		new SelectStationWindow<T>(_select_station_desc, ta, std::move(proc), level, bridge_ramp);
-	} else {
-		proc(false, StationID::Invalid());
+	const bool buried = level != INT16_MIN;
+	if (StationJoinerNeeded(proc, buried)) {
+		FindStationsNearby<T>(ta, false, level, bridge_ramp, pieces);
+		if (!buried || _settings_game.station.distant_join_stations || _stations_nearby_list.size() > 1) {
+			if (!_settings_client.gui.persistent_buildingtools) ResetObjectToPlace();
+			new SelectStationWindow<T>(_select_station_desc, ta, std::move(proc), level, bridge_ramp, pieces);
+			return;
+		}
 	}
+	proc(false, StationID::Invalid());
 }
 
 /**
@@ -3234,9 +3317,9 @@ void ShowSelectBaseStationIfNeeded(TileArea ta, StationPickerCmdProc&& proc, int
  * @param ta Area to build the station in
  * @param proc Function called to execute the build command.
  */
-void ShowSelectStationIfNeeded(TileArea ta, StationPickerCmdProc proc, int16_t level)
+void ShowSelectStationIfNeeded(TileArea ta, StationPickerCmdProc proc, int16_t level, std::span<const RailPlatformPosition> pieces)
 {
-	ShowSelectBaseStationIfNeeded<StationTypeFilter>(ta, std::move(proc), level);
+	ShowSelectBaseStationIfNeeded<StationTypeFilter>(ta, std::move(proc), level, INVALID_TILE, pieces);
 }
 
 /**
@@ -3611,7 +3694,7 @@ bool ShouldShowBaseStationViewportLabel(const BaseStation *bst)
 /** Passenger departures are quoted on demand. Painting or browsing a result never runs a sale. */
 namespace {
 enum TicketQueryWidget : WidgetID {
-	TQ_FROM, TQ_FROM_MAP, TQ_SWAP, TQ_TO, TQ_TO_MAP, TQ_TIME, TQ_FILTER, TQ_AVAILABLE, TQ_SEARCH, TQ_STAMP, TQ_LIST, TQ_SCROLL, TQ_DIRECT, TQ_CHANGE, TQ_EARLIEST,
+	TQ_FROM, TQ_FROM_MAP, TQ_SWAP, TQ_TO, TQ_TO_MAP, TQ_TIME, TQ_FILTER, TQ_AVAILABLE, TQ_SEARCH, TQ_STAMP, TQ_LIST, TQ_SCROLL, TQ_DIRECT, TQ_CHANGE, TQ_PREV, TQ_NEXT,
 };
 static constexpr NWidgetPart ticket_query_widgets[] = {
 	NWidget(NWID_HORIZONTAL),
@@ -3625,14 +3708,17 @@ static constexpr NWidgetPart ticket_query_widgets[] = {
 		NWidget(WWT_PUSHTXTBTN, Colours::Grey, TQ_SWAP), SetStringTip(STR_TQ_SWAP),
 		NWidget(WWT_DROPDOWN, Colours::Grey, TQ_TO), SetStringTip(STR_EMPTY), SetMinimalSize(156, 14), SetFill(1, 0), SetResize(1, 0),
 		NWidget(WWT_PUSHTXTBTN, Colours::Grey, TQ_TO_MAP), SetStringTip(STR_TQ_PICK),
-		NWidget(WWT_DROPDOWN, Colours::Grey, TQ_TIME), SetStringTip(STR_EMPTY), SetMinimalSize(112, 14), SetFill(1, 0), SetResize(1, 0),
 		NWidget(WWT_PUSHTXTBTN, Colours::LightBlue, TQ_SEARCH), SetStringTip(STR_TQ_RUN), SetMinimalSize(52, 16),
+	EndContainer(),
+	NWidget(NWID_HORIZONTAL),
+		NWidget(WWT_PUSHTXTBTN, Colours::Grey, TQ_PREV), SetStringTip(STR_TQ_PREV), SetMinimalSize(90, 16), SetFill(1, 0), SetResize(1, 0),
+		NWidget(WWT_DROPDOWN, Colours::Grey, TQ_TIME), SetStringTip(STR_EMPTY), SetMinimalSize(180, 16), SetFill(1, 0), SetResize(1, 0),
+		NWidget(WWT_PUSHTXTBTN, Colours::Grey, TQ_NEXT), SetStringTip(STR_TQ_NEXT), SetMinimalSize(90, 16), SetFill(1, 0), SetResize(1, 0),
 	EndContainer(),
 	NWidget(NWID_HORIZONTAL),
 		NWidget(WWT_TEXTBTN, Colours::LightBlue, TQ_FILTER), SetStringTip(STR_TQ_ALL), SetFill(1, 0), SetResize(1, 0),
 		NWidget(WWT_TEXTBTN, Colours::LightBlue, TQ_DIRECT), SetStringTip(STR_TQ_DIRECT), SetFill(1, 0), SetResize(1, 0),
 		NWidget(WWT_TEXTBTN, Colours::LightBlue, TQ_CHANGE), SetStringTip(STR_TQ_CHANGE), SetFill(1, 0), SetResize(1, 0),
-		NWidget(WWT_TEXTBTN, Colours::LightBlue, TQ_EARLIEST), SetStringTip(STR_TQ_FAST), SetFill(1, 0), SetResize(1, 0),
 		NWidget(WWT_TEXTBTN, Colours::Grey, TQ_AVAILABLE), SetStringTip(STR_TQ_SEATS, STR_TQ_STOCK_HELP), SetFill(1, 0), SetResize(1, 0),
 	EndContainer(),
 	NWidget(WWT_PANEL, Colours::Grey), NWidget(WWT_TEXT, Colours::Grey, TQ_STAMP), SetStringTip(STR_EMPTY), SetFill(1, 0), SetResize(1, 0), EndContainer(),
@@ -3646,9 +3732,66 @@ static WindowDesc ticket_query_desc(__FILE__, __LINE__, WindowPosition::Automati
 		WindowClass::PassengerTicketQuery, WindowClass::None, {}, ticket_query_widgets);
 
 struct TicketQueryWindow : Window {
+	enum class Section { Current, Later };
+	/* Nonnegative choices are relative timetable days. Negative choices are
+	 * rolling windows (hours), or the original delayed starts (minutes). */
+	static constexpr int MAX_DAY = 14; ///< Today is day one of the fifteen-day booking window.
+	int period = -24;
+	bool later_open = false;
+	static constexpr size_t SECTION_HEADER = SIZE_MAX;
+
+	static std::string PeriodName(int value)
+	{
+		switch (value) {
+			case 0: return GetString(STR_TQ_TODAY);
+			case 1: return GetString(STR_TQ_TOMORROW);
+			case 2: return GetString(STR_TQ_NEXTDAY);
+			case -30: case -60: case -120: return GetString(STR_TQ_LATER, -value);
+			default: return value < 0 ? GetString(STR_TQ_ROLL, -value) : GetString(STR_TQ_DAY, value);
+		}
+	}
+
+	int64_t DepartureHorizon(StateTicks clock, int64_t ticks_per_minute) const
+	{
+		const auto midnight = _settings_time.ToTickMinutes(clock).ToSameDayClockTime(0, 0);
+		return _settings_time.FromTickMinutes(midnight).base() - clock.base() + (MAX_DAY + 1) * 1440 * ticks_per_minute;
+	}
+
+	std::pair<int64_t, int64_t> DepartureRange(StateTicks clock, int64_t ticks_per_minute) const
+	{
+		const int64_t day = 1440 * ticks_per_minute;
+		if (period < 0) {
+			if (period == -24 || period == -72 || period == -168) return {0, -period * 60 * ticks_per_minute};
+			const int64_t start = -period * ticks_per_minute;
+			return {start, start + day};
+		}
+		const auto midnight = _settings_time.ToTickMinutes(clock).ToSameDayClockTime(0, 0);
+		const int64_t start = _settings_time.FromTickMinutes(midnight).base() - clock.base() + period * day;
+		return {std::max<int64_t>(0, start), start + day};
+	}
+
+	/* Keep header hit testing and drawing on the same percentage boundaries. */
+	static constexpr int bounds[] = {0, 23, 42, 57, 71, 84, 100};
+	enum class Sort : uint8_t { Departure = 2, Duration, Seats, Fare };
+	Sort sort_by = Sort::Departure;
+	bool descending = false;
+
 	struct Offer {
 		size_t legs;
+		int64_t elapsed = -1, seats = -1, fare = -1;
+		int64_t SortValue(Sort column) const
+		{
+			switch (column) {
+				case Sort::Departure: return this->departure_offset;
+				case Sort::Duration: return this->elapsed;
+				case Sort::Seats: return this->seats;
+				case Sort::Fare: return this->fare;
+				default: NOT_REACHED();
+			}
+		}
 		int64_t arrival;
+		int64_t departure_offset = -1;
+		Section section = Section::Current;
 		bool available, open = false;
 		std::string summary, kind, departure, arrival_time, duration, availability, price;
 		/* vehicle: the ride's carrier, drawing its type icon; invalid hides it. */
@@ -3662,7 +3805,7 @@ struct TicketQueryWindow : Window {
 	std::vector<Offer> offers;
 	std::vector<Line> lines;
 	StationID from, to = StationID::Invalid();
-	int after = 0, filter = 0;
+	int filter = 0;
 	bool only_available = false, searched = false;
 	bool query_pending = false, query_limited = false, query_failed = false, query_topology_only = false;
 	std::shared_ptr<PassengerQueryJob> query;
@@ -3671,7 +3814,7 @@ struct TicketQueryWindow : Window {
 	size_t visible_offers = 0;
 	Scrollbar *scroll;
 	std::vector<NWidgetBase *> company_widgets; ///< Widgets following the local company's colour.
-	static constexpr WidgetID filter_buttons[] = {TQ_FILTER, TQ_DIRECT, TQ_CHANGE, TQ_EARLIEST};
+	static constexpr WidgetID filter_buttons[] = {TQ_FILTER, TQ_DIRECT, TQ_CHANGE};
 
 	TicketQueryWindow(StationID origin) : Window(ticket_query_desc), from(origin)
 	{
@@ -3679,6 +3822,7 @@ struct TicketQueryWindow : Window {
 		this->scroll = this->GetScrollbar(TQ_SCROLL);
 		this->FinishInitNested(0);
 		this->UseCompanyColour();
+		this->ResetResults();
 	}
 	/** The caption is filled with the owning company's colour, so the window belongs to the local company. */
 	void SetWindowOwner() { this->owner = _local_company; }
@@ -3747,7 +3891,7 @@ struct TicketQueryWindow : Window {
 		switch (w) {
 			case TQ_FROM: return GetString(STR_TQ_FROM, StationName(from));
 			case TQ_TO: return GetString(STR_TQ_TO, StationName(to));
-			case TQ_TIME: return after ? GetString(STR_TQ_LATER, after) : GetString(STR_TQ_NOW);
+			case TQ_TIME: return PeriodName(period);
 			case TQ_STAMP:
 				if (!searched) return GetString(from == to && Station::IsValidID(from) ? STR_TQ_SAME : STR_TQ_START);
 				return fmt::format("{} · {}", GetString(STR_TQ_RESULTS, visible_offers, stamp), GetString(QueryStatus()));
@@ -3760,14 +3904,31 @@ struct TicketQueryWindow : Window {
 		visible_offers = 0;
 		for (size_t i = 0; i < std::size(filter_buttons); ++i) SetWidgetLoweredState(filter_buttons[i], i == static_cast<size_t>(filter));
 		std::stable_sort(offers.begin(), offers.end(), [&](const Offer &a, const Offer &b) {
-			if (filter != 3 && a.legs != b.legs) return a.legs < b.legs;
-			return (a.arrival < 0 ? INT64_MAX : a.arrival) < (b.arrival < 0 ? INT64_MAX : b.arrival);
+			if (a.section != b.section) return a.section < b.section;
+			const auto x = a.SortValue(sort_by);
+			const auto y = b.SortValue(sort_by);
+			/* Unknown values follow known ones in either direction. Sold out is known zero. */
+			if ((x < 0) != (y < 0)) return x >= 0;
+			if (x >= 0 && x != y) return descending ? x > y : x < y;
+			const auto known = [](int64_t value) { return value < 0 ? INT64_MAX : value; };
+			return std::tuple{known(a.departure_offset), known(a.arrival), a.legs} <
+					std::tuple{known(b.departure_offset), known(b.arrival), b.legs};
 		});
+		SetWidgetDisabledState(TQ_PREV, period <= 0);
+		SetWidgetDisabledState(TQ_NEXT, period >= MAX_DAY);
+		size_t header = SIZE_MAX;
 		for (size_t i = 0; i < offers.size(); ++i) {
-			const Offer &o = offers[i];
+			auto &o = offers[i];
 			if (only_available && !o.available) continue;
-			/* A graph route has no known number of rides or transfers. */
-			if (o.legs != 0 && ((filter == 1 && o.legs != 1) || (filter == 2 && o.legs == 1))) continue;
+			if ((filter == 1 && o.legs != 1) || (filter == 2 && o.legs == 1)) continue;
+			if (o.section == Section::Later) {
+				if (header == SIZE_MAX) {
+					header = lines.size();
+					lines.push_back({SECTION_HEADER, 0});
+				}
+				++lines[header].detail;
+				if (!later_open) continue;
+			}
 			++visible_offers;
 			lines.push_back({i, 0});
 			if (o.open) {
@@ -3777,6 +3938,7 @@ struct TicketQueryWindow : Window {
 			}
 		}
 		scroll->SetCount(lines.size());
+		UpdateRoute();
 		SetDirty();
 	}
 	void ResetResults()
@@ -3785,7 +3947,7 @@ struct TicketQueryWindow : Window {
 		query_pending = query_limited = query_failed = query_topology_only = false;
 		searched = false;
 		offers.clear();
-		RemoveViewportClientRoute();
+		later_open = false;
 		UpdateLines();
 		SetWidgetDisabledState(TQ_SEARCH, from == to || !Station::IsValidID(from) || !Station::IsValidID(to));
 	}
@@ -3805,17 +3967,21 @@ struct TicketQueryWindow : Window {
 	{
 		if (query_pending) {
 			query_pending = false;
-			query = StartPassengerQuery(CapturePassengerQuery(from, to, after));
+			auto snapshot = CapturePassengerQuery(from, to, 0);
+			const auto [begin, end] = DepartureRange(snapshot.clock, snapshot.ticks_per_minute);
+			snapshot.earliest = begin;
+			const int64_t horizon = DepartureHorizon(snapshot.clock, snapshot.ticks_per_minute);
+			query = StartPassengerQuery(std::move(snapshot), end, horizon);
 			return;
 		}
 		if (auto result = TakePassengerQueryResult(query)) {
 			query.reset();
 			if (!Station::IsValidID(from) || !Station::IsValidID(to)) { ResetResults(); return; }
-			ShowResults(*result);
+			ShowResults(std::move(*result));
 		}
 	}
 
-	void ShowResults(const PassengerQueryResult &result)
+	void ShowResults(PassengerQueryResult &&result)
 	{
 		searched = true;
 		query_limited = result.limited;
@@ -3837,8 +4003,6 @@ struct TicketQueryWindow : Window {
 		destination_name = StationName(to);
 		const int ticks_per_minute = result.ticks_per_minute;
 		const bool selling = result.selling;
-		size_t confirmed_routes = 0;
-		for (const auto &group : result.groups) confirmed_routes += group.routes.size();
 		auto vehicle_name = [](VehicleID vehicle) {
 			return Vehicle::IsValidID(vehicle) ? GetString(STR_VEHICLE_NAME, vehicle) : fmt::format("#{}", vehicle.base());
 		};
@@ -3862,12 +4026,10 @@ struct TicketQueryWindow : Window {
 			const int64_t end = route.legs.back().arrival;
 			return selling && room != 0 && !bus && !pending && (route.legs.size() == 1 || end >= 0);
 		};
-		/* A leg's candidate vehicles appear in the group details; mark those that a verified itinerary also uses.
-		 * The stations and labels of the itinerary drawn on the map are collected alongside. */
-		const PassengerQueryRoute *mapped = nullptr;
-		auto push_group_details = [&](const PassengerQueryGroup &group, Offer &o) {
-			std::vector<std::set<VehicleID>> confirmed(std::max(group.candidates.size(), group.stations.size() > 0 ? group.stations.size() - 1 : 0));
-			for (const auto &route : group.routes) {
+		/* Only complete, time-checked itineraries belong in the list and its details.
+		 * A station path or a timed prefix does not establish a connection. */
+		auto push_group_details = [&](std::span<const PassengerQueryRoute> routes, const PassengerQueryRoute &mapped, Offer &o) {
+			for (const auto &route : routes) {
 				uint room;
 				bool bus, pending;
 				const bool available = route_available(route, room, bus, pending);
@@ -3877,9 +4039,8 @@ struct TicketQueryWindow : Window {
 				o.detail.push_back({GetString(STR_TQ_VERIFIED), fmt::format("{} → {}", time(departure), time(end))});
 				for (size_t i = 0; i < route.legs.size(); ++i) {
 					const auto &leg = route.legs[i];
-					confirmed[i].insert(leg.vehicle);
 					const auto name = !leg.number.empty() ? leg.number : vehicle_name(leg.vehicle);
-					if (&route == mapped) {
+					if (&route == &mapped) {
 						/* Every stop of the leg is drawn: where it is boarded, those it passes and where the passenger gets off. */
 						const Colours colour = line_colour(leg.vehicle);
 						const auto step = [colour](StationID stop, const std::string &number) {
@@ -3916,122 +4077,117 @@ struct TicketQueryWindow : Window {
 				}
 				for (size_t i = detail_start; i < o.detail.size(); ++i) o.detail[i].available = available;
 			}
-			const bool show_prefix = group.routes.empty() && !group.timed_prefix.empty();
-			if (show_prefix) {
-				o.detail.push_back({GetString(STR_TQ_UNSURE), {}, VehicleID::Invalid()});
-				for (const auto &leg : group.timed_prefix) {
-					const auto name = !leg.number.empty() ? leg.number : vehicle_name(leg.vehicle);
-					o.detail.push_back({name, fmt::format("{} {} → {} {}", time(leg.departure), StationName(leg.from), time(leg.arrival), StationName(leg.to)), leg.vehicle});
-				}
-			}
-			bool any_candidate = false;
-			for (size_t i = 0; i < group.candidates.size(); ++i) {
-				for (VehicleID vehicle : group.candidates[i]) {
-					if (show_prefix && i < group.timed_prefix.size() && vehicle == group.timed_prefix[i].vehicle) continue;
-					if (!any_candidate) o.detail.push_back({GetString(STR_TQ_CANDIDATES), {}, VehicleID::Invalid()});
-					any_candidate = true;
-					o.detail.push_back({fmt::format("{} · {}", vehicle_name(vehicle), confirmed[i].contains(vehicle) ? GetString(STR_TQ_CANDIDATE) : GetString(STR_TQ_TIME)),
-							fmt::format("{} → {}", StationName(group.stations[i]), StationName(group.stations[i + 1])), vehicle});
-				}
-			}
 		};
-		if (!result.link_path.empty()) {
-			Offer o{};
-			o.arrival = -1;
-			o.summary = fmt::format("{} → {}", origin_name, destination_name);
-			o.kind = GetString(STR_TQ_LINK_GRAPH);
-			o.departure = o.arrival_time = o.duration = GetString(STR_TQ_TIME);
-			o.availability = GetString(STR_TQ_UNSURE);
-			o.price = "—";
-			for (size_t i = 1; i < result.link_path.size(); ++i) {
-				o.detail.push_back({fmt::format("{} → {}", StationName(result.link_path[i - 1]), StationName(result.link_path[i])), {}, VehicleID::Invalid()});
+		/* Only the boarding time belongs to the selected window. Never truncate
+		 * an overnight journey or count an on-board renumbering as a transfer. */
+		const auto [begin, end_exclusive] = DepartureRange(clock, ticks_per_minute);
+		using Service = std::pair<CompanyID, std::string>;
+		auto service = [&](const PassengerQueryLeg &leg) -> Service {
+			const auto *v = Vehicle::GetIfValid(leg.vehicle);
+			return {v == nullptr ? CompanyID::Invalid() : v->owner,
+					leg.number.empty() ? fmt::format("#{}", leg.vehicle.base()) : leg.number};
+		};
+		std::map<Service, const PassengerQueryRoute *> nearest;
+		for (const auto &group : result.groups) {
+			if (group.stations.size() != 2) continue;
+			for (const auto &route : group.routes) {
+				const auto &leg = route.legs.front();
+				if (leg.departure < begin) continue;
+				auto &best = nearest[service(leg)];
+				if (best == nullptr || leg.departure < best->legs.front().departure) best = &route;
 			}
-			o.stations = result.link_path;
-			offers.push_back(std::move(o));
 		}
 		int64_t fastest_direct = INT64_MAX;
 		for (const auto &group : result.groups) for (const auto &route : group.routes) {
 			uint room;
 			bool bus, pending;
-			if (route.legs.size() == 1 && route_available(route, room, bus, pending)) fastest_direct = std::min(fastest_direct, route.legs.front().arrival);
+			if (route.legs.size() == 1 && route.legs.front().departure >= begin && route.legs.front().departure < end_exclusive && route_available(route, room, bus, pending)) fastest_direct = std::min(fastest_direct, route.legs.front().arrival);
 		}
-		for (const auto &group : result.groups) {
-			if (group.stations.size() < 2) continue;
-			const size_t legs = group.stations.size() - 1;
+		auto add_offer = [&](std::span<const PassengerQueryRoute> routes, Section section) {
+			if (routes.empty()) return;
+			const size_t legs = routes.front().legs.size();
 			/* Head the group with the fastest verified itinerary; prefer an available one so seats and fare match a bookable journey. */
-			const PassengerQueryRoute *verified = nullptr;
-			for (const auto &route : group.routes) {
-				if (verified == nullptr || route.legs.back().arrival < verified->legs.back().arrival) verified = &route;
+			const PassengerQueryRoute *verified = &routes.front();
+			for (const auto &route : routes) {
+				if (route.legs.back().arrival < verified->legs.back().arrival) verified = &route;
 			}
 			const PassengerQueryRoute *shown = nullptr;
-			for (const auto &route : group.routes) {
+			for (const auto &route : routes) {
 				uint room; bool bus, pending;
 				if (route_available(route, room, bus, pending) && (shown == nullptr || route.legs.back().arrival < shown->legs.back().arrival)) shown = &route;
 			}
 			if (shown == nullptr) shown = verified;
 			Offer o{};
 			o.legs = legs;
-			if (shown != nullptr) {
-				const auto &route = *shown;
-				const auto &legs_ref = route.legs;
-				const int64_t end = legs_ref.back().arrival;
-				o.arrival = end;
-				uint room;
-				bool bus, pending;
-				o.available = route_available(route, room, bus, pending);
-				const bool estimated = std::ranges::any_of(legs_ref, [](const auto &leg) { return leg.estimated_seats; });
-				o.availability = !selling ? GetString(STR_TQ_WALKUP) : pending ? GetString(STR_TQ_UNSURE) : room == 0 ? GetString(STR_TQ_SOLD) :
-						legs_ref.size() > 1 && end < 0 ? GetString(STR_TQ_UNSURE) : bus ? GetString(STR_TQ_BUS) :
-						estimated ? GetString(STR_TQ_ROOM_ESTIMATE, room) : GetString(STR_TQ_ROOM, room);
-				const int64_t first_departure = legs_ref.front().departure;
-				if (first_departure >= 0 && end >= first_departure) {
-					const auto minutes = (end - first_departure) / ticks_per_minute;
-					o.duration = GetString(STR_TQ_ELAPSED_HOURS_MINUTES, minutes / 60, minutes % 60);
-				} else {
-					o.duration = GetString(STR_TQ_TIME);
-				}
-				std::string names;
-				for (size_t i = 0; i < legs_ref.size(); ++i) {
-					const auto &leg = legs_ref[i];
-					if (i != 0) names += " → ";
-					names += !leg.number.empty() ? leg.number : vehicle_name(leg.vehicle);
-				}
-				o.summary = std::move(names);
-				o.departure = time(first_departure);
-				o.arrival_time = time(end);
-				o.price = query_topology_only ? "—" : route.fare < 0 ? GetString(STR_TQ_PRICE) : GetString(STR_JUST_CURRENCY_LONG, route.fare);
-				if (legs_ref.size() > 1 && end >= 0 && fastest_direct != INT64_MAX && fastest_direct - end >= ticks_per_minute) {
-					o.detail.push_back({GetString(STR_TQ_EARLIER, (fastest_direct - end) / ticks_per_minute), {}, VehicleID::Invalid()});
-				}
+			o.section = section;
+			const auto &route = *shown;
+			const auto &legs_ref = route.legs;
+			const int64_t end = legs_ref.back().arrival;
+			o.arrival = end;
+			uint room;
+			bool bus, pending;
+			o.available = route_available(route, room, bus, pending);
+			if (selling && !pending && (room == 0 || (!bus && (legs_ref.size() == 1 || end >= 0)))) o.seats = room;
+			o.fare = route.fare;
+			const bool estimated = std::ranges::any_of(legs_ref, [](const auto &leg) { return leg.estimated_seats; });
+			o.availability = !selling ? GetString(STR_TQ_WALKUP) : pending ? GetString(legs == 1 ? STR_TQ_PENDING : STR_TQ_UNSURE) : room == 0 ? GetString(STR_TQ_SOLD) :
+					legs_ref.size() > 1 && end < 0 ? GetString(STR_TQ_UNSURE) : bus ? GetString(STR_TQ_BUS) :
+					estimated ? GetString(STR_TQ_ROOM_ESTIMATE, room) : GetString(STR_TQ_ROOM, room);
+			const int64_t first_departure = legs_ref.front().departure;
+			if (first_departure >= 0 && end >= first_departure) {
+				o.elapsed = end - first_departure;
+				const auto minutes = o.elapsed / ticks_per_minute;
+				o.duration = GetString(STR_TQ_ELAPSED_HOURS_MINUTES, minutes / 60, minutes % 60);
 			} else {
-				o.arrival = -1;
-				std::string stations;
-				for (size_t i = 0; i < group.stations.size(); ++i) {
-					if (i != 0) stations += " → ";
-					stations += StationName(group.stations[i]);
-				}
-				o.summary = std::move(stations);
-				o.stations = group.stations;
-				o.availability = GetString(STR_TQ_UNSURE);
-				o.duration = o.arrival_time = GetString(STR_TQ_TIME);
-				o.departure = group.timed_prefix.empty() ? GetString(STR_TQ_TIME) : time(group.timed_prefix.front().departure);
-				o.price = "—";
+				o.duration = GetString(STR_TQ_TIME);
 			}
-			o.route_colour = Colours::White;
-			mapped = shown;
-			push_group_details(group, o);
+			std::string names;
+			for (size_t i = 0; i < legs_ref.size(); ++i) {
+				const auto &leg = legs_ref[i];
+				if (i != 0) names += " → ";
+				names += !leg.number.empty() ? leg.number : vehicle_name(leg.vehicle);
+			}
+			o.summary = std::move(names);
+			o.departure_offset = first_departure;
+			o.departure = time(first_departure);
+			o.arrival_time = time(end);
+			o.price = route.fare < 0 ? GetString(STR_TQ_PRICE) : GetString(STR_JUST_CURRENCY_LONG, route.fare);
+			if (legs_ref.size() > 1 && end >= 0 && fastest_direct != INT64_MAX && fastest_direct - end >= ticks_per_minute) {
+				o.detail.push_back({GetString(STR_TQ_EARLIER, (fastest_direct - end) / ticks_per_minute), {}, VehicleID::Invalid()});
+			}
+			push_group_details(routes, route, o);
 			o.kind = legs == 1 ? GetString(STR_TQ_DIRECT) : GetString(STR_TQ_CHANGES, legs - 1);
 			offers.push_back(std::move(o));
+		};
+		for (auto &group : result.groups) {
+			if (group.routes.empty()) continue;
+			if (group.stations.size() != 2) {
+				std::erase_if(group.routes, [&](const PassengerQueryRoute &route) {
+					const int64_t departure = route.legs.front().departure;
+					return departure < begin || departure >= end_exclusive;
+				});
+				add_offer(group.routes, Section::Current);
+				continue;
+			}
+
+			/* One row per verified departure, even when the number changes on board. */
+			for (const auto &route : group.routes) {
+				const auto &leg = route.legs.front();
+				if (leg.departure < begin || leg.departure >= DepartureHorizon(clock, ticks_per_minute)) continue;
+				if (leg.departure >= end_exclusive && nearest.at(service(leg)) != &route) continue;
+				add_offer({&route, 1}, leg.departure < end_exclusive ? Section::Current : Section::Later);
+			}
 		}
 		scroll->SetPosition(0);
 		UpdateLines();
-		UpdateRoute();
 	}
 	/** An expanded offer draws its stations on the map; the first open one wins. */
 	void UpdateRoute() const
 	{
 		const Offer *shown = nullptr;
-		for (const auto &o : offers) {
+		for (const auto &line : lines) {
+			if (line.offer == SECTION_HEADER || line.detail != 0) continue;
+			const auto &o = offers[line.offer];
 			if (o.open && !o.stations.empty()) { shown = &o; break; }
 		}
 		if (shown == nullptr) RemoveViewportClientRoute();
@@ -4046,7 +4202,6 @@ struct TicketQueryWindow : Window {
 		const Rect area = r.Shrink(WidgetDimensions::scaled.framerect);
 		const int pad = ScaleGUITrad(3);
 		const int line_height = GetCharacterHeight(FontSize::Normal);
-		constexpr int bounds[] = {0, 23, 42, 55, 71, 84, 100};
 		auto cell = [&](int col, int y, const std::string &value, PixelColour colour) {
 			DrawString(area.left + area.Width() * bounds[col] / 100 + pad,
 					area.left + area.Width() * bounds[col + 1] / 100 - pad, y, value,
@@ -4055,14 +4210,31 @@ struct TicketQueryWindow : Window {
 		GfxFillRect(area, GREY_SCALE(14));
 		GfxFillRect(area.WithHeight(HeaderHeight()), Shade(Shade::Dark));
 		constexpr StringID headers[] = {STR_TQ_SERVICE, STR_TQ_STATIONS, STR_TQ_TIMES, STR_TQ_ELAPSED, STR_TQ_STOCK, STR_TQ_FARE};
-		for (size_t col = 0; col < std::size(headers); ++col) cell(col, area.top + ScaleGUITrad(2), GetString(headers[col]), PC_WHITE);
+		static_assert(std::size(headers) + 1 == std::size(bounds));
+		for (size_t col = 0; col < std::size(headers); ++col) {
+			const bool active = col == static_cast<size_t>(sort_by);
+			const int left = area.left + area.Width() * bounds[col] / 100;
+			const int right = area.left + area.Width() * bounds[col + 1] / 100 - 1;
+			DrawString(left + pad, right - (active ? SortButtonWidth() : pad), area.top + ScaleGUITrad(2),
+					GetString(headers[col]), ExtendedTextColour{PC_WHITE, {ExtendedTextColourFlag::NoShade}});
+			if (active) {
+				const Rect arrow{right - SortButtonWidth() + 1, area.top, right, area.top + HeaderHeight() - 1};
+				DrawSpriteIgnorePadding(descending ? SPR_ARROW_DOWN : SPR_ARROW_UP, PAL_NONE, arrow, {AlignmentH::Centre, AlignmentV::Middle});
+			}
+		}
 
 		int y = area.top + HeaderHeight();
 		if (lines.empty() && (searched || query_pending || query != nullptr)) DrawString(area.left + pad, area.right, y + pad, QueryStatus(), PC_BLACK);
 		for (size_t i = scroll->GetPosition(); i < lines.size() && y + RowHeight() <= area.bottom + 1; ++i, y += RowHeight()) {
 			const auto &line = lines[i];
-			const auto &o = offers[line.offer];
 			const Rect row = area.WithY(y, y + RowHeight() - 1);
+			if (line.offer == SECTION_HEADER) {
+				GfxFillRect(row, Shade(Shade::Lighterest));
+				DrawString(row.left + pad, row.right - pad, y + (RowHeight() - line_height) / 2,
+						(later_open ? "- " : "+ ") + GetString(STR_TQ_OTHER, line.detail), PC_BLACK);
+				continue;
+			}
+			const auto &o = offers[line.offer];
 			if (line.detail != 0) {
 				GfxFillRect(row, Shade(Shade::Lighterest));
 				const auto &detail = o.detail[line.detail - 1];
@@ -4111,10 +4283,15 @@ struct TicketQueryWindow : Window {
 				break;
 			case TQ_SWAP: std::swap(from, to); ResetResults(); break;
 			case TQ_TIME:
-				for (int n : {0, 30, 60, 120}) list.push_back(MakeDropDownListStringItem(n == 0 ? GetString(STR_TQ_NOW) : GetString(STR_TQ_LATER, n), n));
-				ShowDropDownList(this, std::move(list), after, w);
+				for (int n : {-24, -72, -168, -30, -60, -120}) list.push_back(MakeDropDownListStringItem(PeriodName(n), MAX_DAY - n));
+				for (int n = 0; n <= MAX_DAY; ++n) list.push_back(MakeDropDownListStringItem(PeriodName(n), n));
+				ShowDropDownList(this, std::move(list), period < 0 ? MAX_DAY - period : period, w);
 				break;
-			case TQ_FILTER: case TQ_DIRECT: case TQ_CHANGE: case TQ_EARLIEST:
+			case TQ_PREV: case TQ_NEXT:
+				period = std::clamp(std::max(0, period) + (w == TQ_NEXT ? 1 : -1), 0, MAX_DAY);
+				Search();
+				break;
+			case TQ_FILTER: case TQ_DIRECT: case TQ_CHANGE:
 				filter = std::find(std::begin(filter_buttons), std::end(filter_buttons), w) - std::begin(filter_buttons);
 				scroll->SetPosition(0);
 				UpdateLines();
@@ -4123,15 +4300,30 @@ struct TicketQueryWindow : Window {
 			case TQ_SEARCH: Search(); break;
 			case TQ_LIST: {
 				const Rect area = GetWidget<NWidgetBase>(TQ_LIST)->GetCurrentRect().Shrink(WidgetDimensions::scaled.framerect);
-				if (pt.y < area.top + HeaderHeight() || pt.y > area.bottom) break;
+				if (!area.Contains(pt)) break;
+				if (pt.y < area.top + HeaderHeight()) {
+					for (size_t col = static_cast<size_t>(Sort::Departure); col <= static_cast<size_t>(Sort::Fare); ++col) {
+						if (pt.x < area.left + area.Width() * bounds[col] / 100 || pt.x >= area.left + area.Width() * bounds[col + 1] / 100) continue;
+						const auto chosen = static_cast<Sort>(col);
+						descending = sort_by == chosen ? !descending : chosen == Sort::Seats;
+						sort_by = chosen;
+						scroll->SetPosition(0);
+						UpdateLines();
+						break;
+					}
+					break;
+				}
 				const int visible = (pt.y - area.top - HeaderHeight()) / RowHeight();
 				if (visible >= scroll->GetCapacity()) break;
 				int row = visible + scroll->GetPosition();
-				if (row >= 0 && static_cast<size_t>(row) < lines.size() && lines[row].detail == 0) {
+				if (row < 0 || static_cast<size_t>(row) >= lines.size()) break;
+				if (lines[row].offer == SECTION_HEADER) {
+					later_open = !later_open;
+					UpdateLines();
+				} else if (lines[row].detail == 0) {
 					auto &o = offers[lines[row].offer];
 					o.open = !o.open;
 					UpdateLines();
-					UpdateRoute();
 				}
 				break;
 			}
@@ -4139,7 +4331,13 @@ struct TicketQueryWindow : Window {
 	}
 	void OnDropdownSelect(WidgetID w, int value, int) override
 	{
-		if (w == TQ_TIME) after = value;
+		if (w == TQ_TIME) {
+			const int choice = value > MAX_DAY ? MAX_DAY - value : value;
+			if (value < 0 || (choice < 0 && choice != -24 && choice != -72 && choice != -168 && choice != -30 && choice != -60 && choice != -120)) return;
+			period = choice;
+			Search();
+			return;
+		}
 		if (w == TQ_FROM || w == TQ_TO) (w == TQ_FROM ? from : to) = StationID{static_cast<uint16_t>(value)};
 		ResetResults();
 	}

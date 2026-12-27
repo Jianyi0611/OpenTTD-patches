@@ -135,7 +135,9 @@ struct BlueprintSignal {
 	bool along;             ///< Signal along the track direction of #track.
 	bool against;           ///< Signal against the track direction of #track.
 	BlueprintSpecRef spec{}; ///< Explicit NewGRF signal style, independent of the game's style slot.
-	std::vector<uint32_t> restriction_items; ///< Independent snapshot, not a live source program ID.
+	/* Legacy wire fields. Blueprint copy no longer records tracerestrict programs
+	 * and paste never restores them; kept so old payloads still deserialise. */
+	std::vector<uint32_t> restriction_items;
 	std::vector<std::string> restriction_labels;
 	std::vector<BlueprintSignalTileRef> restriction_tiles;
 };
@@ -172,8 +174,10 @@ struct BlueprintTunnelBridge {
 /** Road or tram bits on one tile (also the road part of a level crossing). */
 struct BlueprintRoad {
 	TileIndexDiffC offset; ///< Tile offset relative to the blueprint origin.
-	RoadBits bits;         ///< Road pieces on the tile.
+	RoadBits bits;         ///< Road pieces on the tile (only newly added bits in undo records).
 	RoadType roadtype;     ///< Road or tram type of the pieces.
+	DisallowedRoadDirections one_way{}; ///< Buried road directions to disallow, or the result of a change recorded for undo.
+	std::optional<DisallowedRoadDirections> previous_one_way{}; ///< Undo only: the state before a direction change.
 };
 
 /** A road depot. */
@@ -208,6 +212,7 @@ struct BlueprintStationTile {
 	RailType railtype;     ///< Rail type of the platform.
 	StationID station;     ///< Original station; parts of one station are joined again when pasting.
 	BlueprintSpecRef spec{}; ///< NewGRF platform or waypoint style.
+	Track diagonal_track = INVALID_TRACK; ///< Built-in platform on this individual track, with rails recorded separately.
 };
 
 /** A road stop (bus / truck / road waypoint). */
@@ -221,6 +226,16 @@ struct BlueprintRoadStop {
 	RoadType tramtype;     ///< Tram type on the stop (may be INVALID_ROADTYPE).
 	StationID station;     ///< Original station; parts of one station are joined again when pasting.
 	BlueprintSpecRef spec{}; ///< NewGRF stop or road waypoint style.
+};
+
+/** One station tile on a bridge deck, independent of any facility on the ground below. */
+struct BlueprintBridgeStation {
+	TileIndexDiffC offset;    ///< Deck tile relative to the blueprint origin.
+	TileIndexDiffC ramp;      ///< Northern ramp of the supporting bridge.
+	TileIndexDiffC other_end; ///< Southern ramp of the supporting bridge.
+	StationType type;         ///< Rail, bus or truck.
+	StationID station;        ///< Original station group, or the built station in an undo record.
+	BlueprintSpecRef spec{};  ///< Stable NewGRF platform or stop style.
 };
 
 /** A dock (anchored at its land part). */
@@ -278,6 +293,7 @@ struct Blueprint {
 	std::vector<BlueprintShipDepot> ship_depots;
 	std::vector<BlueprintStationTile> station_tiles;
 	std::vector<BlueprintRoadStop> road_stops;
+	std::vector<BlueprintBridgeStation> bridge_stations;
 	std::vector<BlueprintDock> docks;
 	std::vector<BlueprintBuoy> buoys;
 	std::vector<BlueprintAirport> airports;
@@ -320,6 +336,7 @@ struct BlueprintStationRect {
 	RailType railtype;     ///< Rail type.
 	StationID station;     ///< Original station; parts of one station are joined again when pasting.
 	BlueprintSpecRef spec{}; ///< All tiles in this rectangle share the same style.
+	Track diagonal_track = INVALID_TRACK; ///< Built-in platform on this individual track, with rails recorded separately.
 };
 
 /** One underground portal created by an action, for undo only. */
@@ -402,6 +419,7 @@ struct BlueprintUndoRecord {
 };
 
 Blueprint &GetBlueprint(uint slot);
+bool BlueprintBridgeStationOffsetsValid(const Blueprint &blueprint);
 uint CopyAreaToBlueprint(TileArea area, Blueprint &blueprint);
 void ClearBlueprintUndoStack();
 const BlueprintUndoRecord *GetBlueprintUndoRecord();
@@ -439,8 +457,11 @@ void RecordBlueprintUndoBuoy(TileIndex tile);
 void RecordBlueprintUndoDock(TileIndex tile, DiagDirection dir);
 void RecordBlueprintUndoAirport(TileIndex tile, uint8_t type, uint8_t layout, uint8_t rotation, uint8_t air_type, uint16_t w, uint16_t h);
 void RecordBlueprintUndoCustomAirportTile(TileIndex tile, AirType air_type);
-void RecordBlueprintUndoStationTile(TileIndex tile, bool is_waypoint, Axis axis, RailType railtype);
+void RecordBlueprintUndoStationTile(TileIndex tile, bool is_waypoint, Axis axis, RailType railtype, Track diagonal_track = INVALID_TRACK);
 void RecordBlueprintUndoRoadStop(TileIndex tile, StationType type, bool drive_through, DiagDirection dir, Axis axis);
+void RecordBlueprintUndoBuriedRailStation(TileIndex tile, int16_t level, bool is_waypoint, Axis axis, RailType railtype, StationID station, Track diagonal_track, bool built_track);
+void RecordBlueprintUndoBuriedRoad(TileIndex tile, int16_t level, RoadType roadtype, RoadBits added, DisallowedRoadDirections old_one_way, DisallowedRoadDirections one_way);
+void RecordBlueprintUndoBuriedRoadStop(TileIndex tile, int16_t level, RoadStopType type, bool drive_through, DiagDirection dir, RoadType roadtype, StationID station);
 void RecordBlueprintUndoTerraform(TileIndex corner, uint8_t height_before);
 std::vector<BlueprintStationRect> GroupStationTiles(const Blueprint &blueprint);
 std::optional<uint8_t> ResolveBlueprintSignalStyle(const BlueprintSpecRef &spec);

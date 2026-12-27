@@ -10,6 +10,7 @@
 #ifndef ELRAIL_FUNC_H
 #define ELRAIL_FUNC_H
 
+#include "extraplanar_rail_type.h"
 #include "rail.h"
 #include "settings_type.h"
 #include "transparency.h"
@@ -37,6 +38,7 @@ inline bool HasRailCatenaryDrawn(RailType rt, RailType secondary = INVALID_RAILT
 }
 
 void DrawRailCatenary(const TileInfo *ti);
+void DrawBuriedRailCatenary(const TileInfo *ti, const BuriedTrack &rail, TrackBits pieces, RailType railtype);
 void DrawRailCatenaryOnTunnel(const TileInfo *ti);
 void DrawRailCatenaryOnBridge(const TileInfo *ti);
 

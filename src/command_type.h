@@ -812,12 +812,9 @@ enum class Commands : uint16_t {
 	BuriedSignal,                           ///< Build or remove signals on hand-laid underground track.
 	BuriedFacility,                         ///< Place a station or waypoint on underground railway.
 	RemoveBuriedFacility,                   ///< Remove the selected underground railway facility.
-	BuriedRailDepot,                        ///< Build a through-track underground maintenance depot.
 	ConvertBuriedRail,                      ///< Convert tracks in a selected underground layer.
 	ClearBuriedArea,                        ///< Clear railway facilities on one selected underground layer.
 	ProgramBuriedSignal,                    ///< Edit one restriction program on a specific underground layer.
-	BuildBuriedRailVehicle,                 ///< Buy rail stock in a depot on a specified underground level.
-	CloneBuriedRailVehicle,                 ///< Clone a train into a depot on a specified underground level.
 	ManageLayeredSignal,                    ///< Manage signal programs across height layers.
 	RestoreLayeredSignal,                   ///< Restore a signal program on a selected layer.
 	BuriedRoad,                             ///< Lay or remove road on a selected underground level.
@@ -825,6 +822,28 @@ enum class Commands : uint16_t {
 	RoadUndergroundPortal,                  ///< Build one road entrance on a surface slope.
 	BuriedRoadStation,                      ///< Place or remove a road stop on underground road.
 	BuildLegacyRailTunnel,                  ///< Explicitly build a native rail tunnel.
+	BuildDiagonalRailStation,
+	RemoveDiagonalRailStation,
+	ConvertRoadAtLevel,                     ///< Convert roads visible at a selected underground level.
+	BuildBuriedRailVehicle,                 ///< Buy a train in an explicitly identified underground workshop.
+	CloneBuriedRailVehicle,                 ///< Clone a train into an underground workshop.
+	BuriedDepotStartStop,                   ///< Start or stop trains in one underground workshop.
+	BuriedDepotSellAll,                     ///< Sell eligible consists in one underground workshop.
+	BuildBuriedRailDepot,                   ///< Build at an explicit underground level.
+	BuildBuriedRoadDepot,                   ///< Build a road depot at an explicit underground level.
+	RemoveBuriedRoadDepot,                  ///< Remove a buried road depot, optionally keeping the road.
+	BuildBuriedRoadVehicle,                 ///< Buy a road vehicle in an explicitly identified underground depot.
+	BuriedRoadDepotStartStop,               ///< Start or stop road vehicles in one buried depot.
+	BuriedRoadDepotSellAll,                 ///< Sell all road vehicles in one buried depot.
+	BuriedRoadDepotMassAutoreplace,         ///< Apply replacement rules in one buried road depot.
+	CloneBuriedRoadVehicle,                 ///< Clone a road vehicle in a buried depot.
+	SendRoadVehicleToBuriedDepot,           ///< Send a road vehicle to a buried depot.
+	RemoveBuriedRailDepot,                  ///< Remove one buried railway workshop.
+	BuriedDepotMassAutoreplace,             ///< Apply replacement rules in one underground rail depot.
+	SendTrainToBuriedDepot,                 ///< Send a train to one particular underground workshop.
+
+	SyncJoinCaches,                         ///< rebuild the non-saved caches on every peer before a joining client receives the map
+
 	End,                                    ///< Must ALWAYS be on the end of this list!! (period)
 };
 

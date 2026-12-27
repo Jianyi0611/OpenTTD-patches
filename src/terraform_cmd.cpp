@@ -20,7 +20,10 @@
 #include "landscape_cmd.h"
 #include "terraform_cmd.h"
 #include "underground_rail.h"
+#include "underground_reservation.h"
 #include "underground_road.h"
+#include "tracerestrict.h"
+#include "roadveh.h"
 #include "tile_cmd.h"
 #include "core/backup_type.hpp"
 
@@ -444,7 +447,7 @@ CommandCost CmdLevelUnderground(DoCommandFlags flags, TileIndex end, TileIndex s
 		auto old = FindBuriedTile(old_ground.second, tile);
 		const auto old_road = FindBuriedRoadTile(old_ground.second, tile);
 		for (int z = std::min({int(level), low, old_ground.second}); z <= std::max({int(level), high, old_ground.second + int(GetSlopeMaxZ(old_ground.first))}); ++z) {
-			if (IsTunnelInWay(tile, z, ITIWF_IGNORE_BURIED_TRACK)) return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
+			if (IsTunnelInWay(tile, z, ITIWF_IGNORE_BURIED_TRACK | ITIWF_IGNORE_BURIED_ROAD)) return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
 			auto other = FindBuriedTile(z, tile);
 			if (other != _buried_tracks.end() && other != old) return CommandCost(STR_ERROR_UNDERGROUND_NO_CLEARANCE);
 			/* A road on any level the edit touches is in the way, whether rail or road is being moved. */
@@ -455,7 +458,12 @@ CommandCost CmdLevelUnderground(DoCommandFlags flags, TileIndex end, TileIndex s
 		if (old_road != _buried_roads.end()) {
 			/* The road follows the new terrain shape exactly as a buried track does. */
 			if (old_road->second.owner != _current_company.base()) return CMD_ERROR;
-			if (old_road->second.facility != UINT16_MAX) return CommandCost(STR_ERROR_MUST_REMOVE_ROAD_STOP_FIRST);
+			if (old_road->second.HasFacility()) return CommandCost(STR_ERROR_MUST_REMOVE_ROAD_STOP_FIRST);
+			const int16_t road_low = old_road->second.level;
+			const int16_t road_high = old_road->second.uphill != DiagDirection::Invalid ? road_low + 1 : road_low;
+			for (const RoadVehicle *rv : VehiclesOnTile<VehicleType::Road>(tile)) {
+				if (rv->buried_level >= road_low && rv->buried_level <= road_high) return CommandCost(STR_ERROR_ROAD_VEHICLE_IN_THE_WAY);
+			}
 			BuriedRoad to = old_road->second;
 			to.level = static_cast<int16_t>(low);
 			to.uphill = GetInclinedSlopeDirection(slope);
@@ -472,7 +480,19 @@ CommandCost CmdLevelUnderground(DoCommandFlags flags, TileIndex end, TileIndex s
 			continue;
 		}
 		if (from.owner != _current_company.base()) return CMD_ERROR;
-		if (from.facility != UINT16_MAX) return CommandCost(STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
+		if (from.HasFacility()) return CommandCost(STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
+		const int16_t rail_low = from.level;
+		const int16_t rail_high = from.uphill != DiagDirection::Invalid ? rail_low + 1 : rail_low;
+		for (const auto &[id, claim] : _underground_reservations.Claims()) {
+			for (size_t i = claim.first; i < claim.route.size(); ++i) {
+				const auto &step = claim.route[i];
+				if (step.tile == from.tile &&
+						((step.entry_level >= rail_low && step.entry_level <= rail_high) ||
+						(step.exit_level >= rail_low && step.exit_level <= rail_high))) {
+					return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
+				}
+			}
+		}
 		BuriedTrack to = from;
 		to.level = low;
 		to.uphill = GetInclinedSlopeDirection(slope);
@@ -488,6 +508,16 @@ CommandCost CmdLevelUnderground(DoCommandFlags flags, TileIndex end, TileIndex s
 		}
 		for (const auto &key : redundant_grades) _buried_tracks.erase(key);
 		for (const auto &[from,to] : moves) {
+			if (from.level != to.level) {
+				for (Track tr = TRACK_BEGIN; tr < TRACK_END; ++tr) {
+					if (TraceRestrictProgram *prog = GetBuriedSignalProgram(from, tr); prog != nullptr) {
+						if (to.bits || to.uphill != DiagDirection::Invalid) {
+							prog->IncrementRefCount({MakeTraceRestrictRefId(to.tile, tr), to.level});
+						}
+						prog->DecrementRefCount({MakeTraceRestrictRefId(from.tile, tr), from.level}, static_cast<Owner>(from.owner));
+					}
+				}
+			}
 			_buried_tracks.erase({from.level, from.tile});
 			if (to.bits || to.uphill != DiagDirection::Invalid) _buried_tracks[{to.level, to.tile}] = to;
 		}

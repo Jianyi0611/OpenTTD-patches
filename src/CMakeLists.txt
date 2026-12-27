@@ -165,6 +165,12 @@ add_files(
     date_gui.h
     date_type.h
     debug.cpp
+    debug_port/debug_port.cpp
+    debug_port/debug_port.h
+    debug_port/native_capture.cpp
+    debug_port/native_capture.h
+    debug_port/train_data.cpp
+    debug_port/train_data.h
     debug.h
     debug_dbg_assert.h
     debug_desync.h
@@ -224,6 +230,12 @@ add_files(
     error_gui.cpp
     event_logs.cpp
     event_logs.h
+    extraplanar_rail.cpp
+    extraplanar_rail.h
+    extraplanar_rail_routing.cpp
+    extraplanar_rail_type.h
+    extraplanar_reservation.cpp
+    extraplanar_reservation.h
     fileio.cpp
     fileio_func.h
     fileio_type.h
@@ -435,6 +447,8 @@ add_files(
     pbs.cpp
     pbs_air.cpp
     pbs.h
+    pxp_relief.cpp
+    pxp_relief.h
     picker_func.h
     picker_gui.cpp
     picker_gui.h
@@ -461,6 +475,7 @@ add_files(
     rail_gui.h
     rail_gui_type.h
     rail_map.h
+    rail_platform_geometry.h
     rail_settings.h
     rail_type.h
     random_access_file.cpp
@@ -665,6 +680,7 @@ add_files(
     train_cmd.cpp
     train_cmd.h
     train_gui.cpp
+    train_prefetch.h
     train_settings.h
     train_speed_adaptation.h
     transparency.h

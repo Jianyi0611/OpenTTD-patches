@@ -16,6 +16,8 @@
 #include "bridge_map.h"
 #include "town.h"
 #include "waypoint_base.h"
+#include "depot_base.h"
+#include "buried_rail_depot.h"
 #include "pathfinder/yapf/yapf_cache.h"
 #include "pathfinder/water_regions.h"
 #include "tilehighlight_func.h"

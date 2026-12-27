@@ -14,13 +14,17 @@
 #include "../core/format.hpp"
 #include "../strings_func.h"
 
+#include "../command_func.h"
 #include "../company_cmd.h"
+#include "../network/network.h"
 #include "../landscape_cmd.h"
 #include "../misc_cmd.h"
 #include "../news_cmd.h"
 #include "../plans_cmd.h"
 #include "../settings_cmd.h"
 #include "../signs_cmd.h"
+#include "../station_cmd.h"
+#include "../track_type.h"
 #include "../tracerestrict_cmd.h"
 #include "../vehicle_cmd.h"
 #include "../order_cmd.h"
@@ -103,6 +107,8 @@ TEST_CASE("CmdDataT simple tests")
 	CHECK(CmdPayload<Commands::RemovePlan>::Make(PlanID{5}) == CmdPayload<Commands::RemovePlan>::Make(PlanID{5}));
 	CHECK(CmdPayload<Commands::RemovePlan>::Make(PlanID{5}) != CmdPayload<Commands::RemovePlan>::Make(PlanID{6}));
 
+	CHECK(TestCommandPayload<Commands::BuildDiagonalRailStation>({TileIndex{0x1234}, TRACK_LOWER, StationID{513}, true}, {0x92, 0x34, 3, 1, 2, 1}));
+	CHECK(TestCommandPayload<Commands::RemoveDiagonalRailStation>({TileIndex{0x1234}, TRACK_RIGHT, true}, {0x92, 0x34, 5, 1}));
 	CHECK(TestCommandPayload<Commands::AddPlan>({}, {}));
 	CHECK(TestCommandPayload<Commands::CreateOrderList>({"A", OrderListID{513}, true}, {0x41, 0, 1, 2, 1}));
 	CHECK(TestCommandPayload<Commands::MoveOrderListToGroup>({OrderListID{513}, OrderListID::Invalid()}, {1, 2, 255, 255}));
@@ -149,6 +155,28 @@ TEST_CASE("TupleRefCmdData tests")
 	SetPreCheckedCommandPayloadClientID(Commands::CompanyControl, payload2, ClientID{4});
 	CHECK(payload2 != payload);
 	CHECK(TestGeneralCommandPayload<Commands::CompanyControl>(payload2, PayloadChecker{{ 1, 2, 3, 4, 5 }}));
+}
+
+TEST_CASE("SyncJoinCaches is refused for a local network client")
+{
+	CHECK(GetCommandFlags<Commands::SyncJoinCaches>().Test(CommandFlag::Server));
+
+	const bool prev_networking = _networking;
+	const bool prev_network_server = _network_server;
+
+	_networking = true;
+	_network_server = false;
+	CHECK(CmdSyncJoinCaches(DoCommandFlag::Execute).Failed());
+
+	_network_server = true;
+	CHECK(CmdSyncJoinCaches(DoCommandFlag::Execute).Succeeded());
+
+	_networking = false;
+	_network_server = false;
+	CHECK(CmdSyncJoinCaches(DoCommandFlag::Execute).Succeeded());
+
+	_networking = prev_networking;
+	_network_server = prev_network_server;
 }
 
 TEST_CASE("Command string sanitise tests")

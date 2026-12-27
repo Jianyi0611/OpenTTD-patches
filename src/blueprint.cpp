@@ -15,6 +15,7 @@
 #include "blueprint.h"
 #include "blueprint_cmd.h"
 #include "bridge_map.h"
+#include "buried_rail_depot.h"
 #include "command_func.h"
 #include "company_func.h"
 #include "core/math_func.hpp"
@@ -36,6 +37,7 @@
 #include "road_cmd.h"
 #include "road_func.h"
 #include "road_map.h"
+#include "roadstop_base.h"
 #include "settings_type.h"
 #include "signal_func.h"
 #include "slope_type.h"
@@ -53,12 +55,14 @@
 #include "tunnelbridge_map.h"
 #include "underground_rail.h"
 #include "underground_road.h"
+#include "underground_road_cmd.h"
 #include "water_cmd.h"
 #include "water_map.h"
 #include "window_type.h"
 #include "window_func.h"
 #include "waypoint_base.h"
 #include "waypoint_cmd.h"
+#include "waypoint_func.h"
 #include "table/strings.h"
 
 #include "safeguards.h"
@@ -83,7 +87,7 @@ uint Blueprint::CountItems() const
 	return static_cast<uint>(this->rail_tracks.size() + this->signals.size() + this->rail_depots.size()
 			+ this->tunnel_bridges.size() + this->roads.size() + this->road_depots.size()
 			+ this->canals.size() + this->locks.size() + this->ship_depots.size()
-			+ this->station_tiles.size() + this->road_stops.size() + this->docks.size()
+			+ this->station_tiles.size() + this->road_stops.size() + this->bridge_stations.size() + this->docks.size()
 			+ this->buoys.size() + this->airports.size() + this->objects.size());
 }
 
@@ -106,6 +110,21 @@ static TileIndexDiffC BlueprintOffset(TileIndex tile, TileIndex origin)
 	return {static_cast<int16_t>(TileX(tile) - TileX(origin)), static_cast<int16_t>(TileY(tile) - TileY(origin))};
 }
 
+/** Copy a signal's placement and appearance, not its map-specific routing program. */
+static void CopyRailSignal(Blueprint &blueprint, TileIndex tile, TileIndexDiffC offset, Track track)
+{
+	if (!HasSignalOnTrack(tile, track)) return;
+	Trackdir td = TrackToTrackdir(track);
+	BlueprintSpecRef spec{};
+	uint8_t style = GetSignalStyle(tile, track);
+	if (style != 0) {
+		const auto &mapping = _new_signal_style_mapping[style - 1];
+		spec = {mapping.grfid, mapping.grf_local_id};
+	}
+	blueprint.signals.push_back({offset, track, GetSignalType(tile, track), GetSignalVariant(tile, track),
+			HasSignalOnTrackdir(tile, td), HasSignalOnTrackdir(tile, ReverseTrackdir(td)), spec});
+}
+
 /**
  * Copy rail tracks and signals of a plain rail tile (or its depot).
  * @param blueprint Blueprint to copy into.
@@ -122,33 +141,7 @@ static void CopyRailTile(Blueprint &blueprint, TileIndex tile, TileIndexDiffC of
 	for (Track track : SetTrackBitIterator(GetTrackBits(tile))) {
 		blueprint.rail_tracks.push_back({offset, track, GetRailType(tile)});
 
-		if (HasSignalOnTrack(tile, track)) {
-			Trackdir td = TrackToTrackdir(track);
-			BlueprintSpecRef spec{};
-			uint8_t style = GetSignalStyle(tile, track);
-			if (style != 0) {
-				const auto &mapping = _new_signal_style_mapping[style - 1];
-				spec = {mapping.grfid, mapping.grf_local_id};
-			}
-			blueprint.signals.push_back({offset, track, GetSignalType(tile, track), GetSignalVariant(tile, track),
-					HasSignalOnTrackdir(tile, td), HasSignalOnTrackdir(tile, ReverseTrackdir(td)), spec});
-			BlueprintSignal &signal = blueprint.signals.back();
-			if (const TraceRestrictProgram *program = GetTraceRestrictProgram(MakeTraceRestrictRefId(tile, track), false); program != nullptr) {
-				for (auto item : program->items) signal.restriction_items.push_back(item.base());
-				if (program->texts != nullptr) signal.restriction_labels = program->texts->labels;
-				const TileIndex origin = TileAddXY(tile, -offset.x, -offset.y);
-				for (auto iter : program->IterateInstructions()) {
-					const auto type = GetTraceRestrictTypeProperties(iter.Instruction()).value_type;
-					if (type != TRVT_TILE_INDEX && type != TRVT_TILE_INDEX_THROUGH) continue;
-					TileIndex referenced{iter.Secondary()};
-					if (!IsValidTile(referenced)) continue;
-					const auto pos = BlueprintOffset(referenced, origin);
-					if (pos.x >= 0 && pos.y >= 0 && pos.x < blueprint.width && pos.y < blueprint.height) {
-						signal.restriction_tiles.push_back({uint32_t(iter.ItemIter() - program->items.begin() + 1), pos});
-					}
-				}
-			}
-		}
+		CopyRailSignal(blueprint, tile, offset, track);
 	}
 }
 
@@ -200,6 +193,46 @@ static void CopyRoadTile(Blueprint &blueprint, TileIndex tile, TileIndexDiffC of
 	}
 }
 
+static BlueprintSpecRef CaptureBridgeStationSpec(const Station &st, TileIndex tile, StationType type)
+{
+	const bool rail = type == StationType::Rail;
+	const auto &tiles = rail ? st.bridge_platform_tiles : st.bridge_road_stop_tiles;
+	const auto &styles = rail ? st.bridge_platform_styles : st.bridge_road_stop_styles;
+	const auto it = std::lower_bound(tiles.begin(), tiles.end(), tile);
+	if (it == tiles.end() || *it != tile) return {};
+	const uint index = rail ? styles[it - tiles.begin()] >> 8 : styles[it - tiles.begin()];
+	auto get_spec = [index](const auto &specs) -> BlueprintSpecRef {
+		if (index == 0 || index >= specs.size()) return {};
+		return {specs[index].grfid, specs[index].localidx};
+	};
+	return rail ? get_spec(st.speclist) : get_spec(st.roadstop_speclist);
+}
+
+/** The deck facilities live separately from the ground tiles below the span. */
+static void CopyBridgeStations(Blueprint &blueprint, TileIndex origin, TileIndex ramp, TileIndex end, const BlueprintTunnelBridge &bridge)
+{
+	if (bridge.transport != TransportType::Rail && bridge.transport != TransportType::Road) return;
+	if (!IsTileOwner(end, _local_company)) return;
+	if (_underground_rail_view && GetBridgeHeight(ramp) > _rail_slice_level &&
+			(GetTileMaxZ(ramp) > _rail_slice_level || GetTileMaxZ(end) > _rail_slice_level)) return;
+
+	const auto step = TileOffsByDiagDir(GetTunnelBridgeDirection(ramp));
+	for (TileIndex tile = ramp + step; tile != end; tile += step) {
+		Station *station = nullptr;
+		StationType type = StationType::Rail;
+		if (bridge.transport == TransportType::Rail) {
+			station = GetBridgePlatform(tile);
+		} else {
+			const auto stop = GetBridgeRoadStop(tile);
+			if (stop.rs != nullptr && stop.rs->deck_ramp == ramp) station = stop.st;
+			type = stop.type == RoadStopType::Truck ? StationType::Truck : StationType::Bus;
+		}
+		if (station == nullptr || station->owner != _local_company || !IsBridgeAbove(tile) || GetNorthernBridgeEnd(tile) != ramp) continue;
+		blueprint.bridge_stations.push_back({BlueprintOffset(tile, origin), bridge.offset, bridge.other_end, type,
+				station->index, CaptureBridgeStationSpec(*station, tile, type)});
+	}
+}
+
 /**
  * Copy a tunnel or bridge if it is fully contained in the copied area.
  * @param blueprint Blueprint to copy into.
@@ -227,6 +260,7 @@ static void CopyTunnelBridgeTile(Blueprint &blueprint, const TileArea &area, Til
 	tb.roadtype = tb.transport == TransportType::Road ? GetRoadTypeRoad(tile) : INVALID_ROADTYPE;
 	tb.tramtype = tb.transport == TransportType::Road ? GetRoadTypeTram(tile) : INVALID_ROADTYPE;
 	blueprint.tunnel_bridges.push_back(tb);
+	if (tb.is_bridge) CopyBridgeStations(blueprint, area.tile, tile, other, tb);
 }
 
 /**
@@ -306,6 +340,19 @@ static void CopyStationTile(Blueprint &blueprint, TileIndex tile, TileIndexDiffC
 		case StationType::Rail:
 		case StationType::RailWaypoint: {
 			BlueprintStationTile st{offset, IsRailWaypointTile(tile), GetRailStationAxis(tile), GetRailType(tile), GetStationIndex(tile)};
+			if (IsDiagonalRailStationTile(tile)) {
+				for (Track track : SetTrackBitIterator(GetRailStationTrackBits(tile))) {
+					st.railtype = GetRailTypeByTrack(tile, track);
+					blueprint.rail_tracks.push_back({offset, track, st.railtype});
+					if (HasBit(GetRailStationPlatformBits(tile), track)) {
+						st.diagonal_track = track;
+						blueprint.station_tiles.push_back(st);
+					} else {
+						CopyRailSignal(blueprint, tile, offset, track);
+					}
+				}
+				break;
+			}
 			if (const StationSpec *spec = GetStationSpec(tile); spec != nullptr) st.spec = {spec->grf_prop.grfid, spec->grf_prop.local_id};
 			blueprint.station_tiles.push_back(st);
 			break;
@@ -429,6 +476,11 @@ static TileIndexDiffC ShrinkBlueprintToContents(Blueprint &blueprint)
 	}
 	for (const BlueprintStationTile &v : blueprint.station_tiles) include(v.offset.x, v.offset.y);
 	for (const BlueprintRoadStop &v : blueprint.road_stops) include(v.offset.x, v.offset.y);
+	for (const BlueprintBridgeStation &v : blueprint.bridge_stations) {
+		include(v.offset.x, v.offset.y);
+		include(v.ramp.x, v.ramp.y);
+		include(v.other_end.x, v.other_end.y);
+	}
 	for (const BlueprintDock &v : blueprint.docks) {
 		TileIndexDiffC d = TileIndexDiffCByDiagDir(v.dir);
 		include(v.offset.x, v.offset.y);
@@ -463,6 +515,11 @@ static TileIndexDiffC ShrinkBlueprintToContents(Blueprint &blueprint)
 	for (BlueprintShipDepot &v : blueprint.ship_depots) shift(v.offset);
 	for (BlueprintStationTile &v : blueprint.station_tiles) shift(v.offset);
 	for (BlueprintRoadStop &v : blueprint.road_stops) shift(v.offset);
+	for (BlueprintBridgeStation &v : blueprint.bridge_stations) {
+		shift(v.offset);
+		shift(v.ramp);
+		shift(v.other_end);
+	}
 	for (BlueprintDock &v : blueprint.docks) shift(v.offset);
 	for (BlueprintBuoy &v : blueprint.buoys) shift(v.offset);
 	for (BlueprintAirport &v : blueprint.airports) {
@@ -518,6 +575,96 @@ static void CopySurfaceTileToBlueprint(TileArea area, TileIndex tile, TileIndexD
 	}
 }
 
+/** Capture the station spec mapping, even if its NewGRF is no longer loaded. */
+static BlueprintSpecRef CaptureBuriedRailSpec(const BuriedTrack &rail)
+{
+	const BaseStation *station = BaseStation::GetIfValid(StationID{rail.facility});
+	const uint index = rail.style >> 8;
+	if (station == nullptr || index == 0 || index >= station->speclist.size()) return {};
+	const auto &mapping = station->speclist[index];
+	return {mapping.grfid, mapping.localidx};
+}
+
+/** Capture the road stop's stable NewGRF identity, not its per-station slot. */
+static BlueprintSpecRef CaptureBuriedRoadStopSpec(const BuriedRoad &road)
+{
+	const Station *station = Station::GetIfValid(StationID{road.facility});
+	if (station == nullptr || road.stop_specindex == 0 || road.stop_specindex >= station->roadstop_speclist.size()) return {};
+	const auto &mapping = station->roadstop_speclist[road.stop_specindex];
+	return {mapping.grfid, mapping.localidx};
+}
+
+static void CopyBuriedRailTile(Blueprint &blueprint, TileIndex tile, TileIndexDiffC offset)
+{
+	const auto it = FindBuriedTile(_rail_slice_level, tile);
+	if (it == _buried_tracks.end() || it->second.owner != _local_company.base() || it->second.bits == 0) return;
+	const BuriedTrack &rail = it->second;
+	const RailType railtype = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail.label));
+	if (railtype == INVALID_RAILTYPE) return;
+
+	if (rail.depot != UINT16_MAX) {
+		/* A buried depot is stored like a surface rail depot; the target slice
+		 * decides on paste whether it lands underground. */
+		if (rail.depot_facing >= DiagDirection::End) return;
+		blueprint.rail_depots.push_back({offset, rail.depot_facing, railtype});
+		return;
+	}
+
+	const StationID facility{rail.facility};
+	if (rail.facility != UINT16_MAX && rail.platform_bits == 0) {
+		const bool waypoint = Waypoint::IsValidID(facility);
+		const Axis axis = HasBit(rail.bits, TRACK_X) ? Axis::X : Axis::Y;
+		blueprint.station_tiles.push_back({offset, waypoint, axis, railtype, facility, CaptureBuriedRailSpec(rail)});
+		/* A buried waypoint, unlike a station, requires the track to be laid first. */
+		if (waypoint) blueprint.rail_tracks.push_back({offset, AxisToTrack(axis), railtype});
+	} else {
+		for (Track track : SetTrackBitIterator(static_cast<TrackBits>(rail.bits))) {
+			blueprint.rail_tracks.push_back({offset, track, railtype});
+			/* A diagonal platform occupies specific half-tracks, not the whole tile. */
+			if (rail.facility != UINT16_MAX && HasBit(rail.platform_bits, track)) {
+				blueprint.station_tiles.push_back({offset, false, Axis::X, railtype, facility, {}, track});
+			}
+		}
+	}
+
+	if (rail.signals == 0) return;
+	for (Track track : SetTrackBitIterator(static_cast<TrackBits>(rail.bits))) {
+		const Trackdir td = TrackToTrackdir(track);
+		const bool along = HasBit(rail.signals, td);
+		const bool against = HasBit(rail.signals, ReverseTrackdir(td));
+		if (!along && !against) continue;
+		const SignalType type = HasBit(rail.one_way, track) ? SignalType::PathOneWay : SignalType::Path;
+		const SignalVariant variant = HasBit(rail.semaphore, track) ? SignalVariant::Semaphore : SignalVariant::Electric;
+		blueprint.signals.push_back({offset, track, type, variant, along, against});
+	}
+}
+
+static void CopyBuriedRoadTile(Blueprint &blueprint, TileIndex tile, TileIndexDiffC offset)
+{
+	const auto it = FindBuriedRoadTile(_rail_slice_level, tile);
+	if (it == _buried_roads.end() || it->second.owner != _local_company.base() || it->second.bits == 0) return;
+	const BuriedRoad &road = it->second;
+	const RoadType roadtype = static_cast<RoadType>(road.roadtype);
+	if (roadtype >= ROADTYPE_END || RoadTypeIsTram(roadtype)) return;
+	if (road.depot != UINT16_MAX) {
+		/* A buried road depot is stored like a surface road depot; the target
+		 * slice decides on paste whether it lands underground. */
+		if (road.depot_facing >= DiagDirection::End) return;
+		blueprint.road_depots.push_back({offset, road.depot_facing, roadtype});
+		return;
+	}
+	/* Stops are separate from the road: the road (including its directions) is
+	 * still useful if stations are filtered out, and must precede the stop. */
+	blueprint.roads.push_back({offset, static_cast<RoadBits>(road.bits), roadtype, road.one_way});
+	if (road.facility == UINT16_MAX || road.stop_kind == 0) return;
+	const bool drive_through = road.stop_kind == 1;
+	const StationType type = road.stop_type == to_underlying(RoadStopType::Truck) ? StationType::Truck : StationType::Bus;
+	blueprint.road_stops.push_back({offset, type, drive_through,
+			drive_through ? DiagDirection::Invalid : road.bay_dir,
+			drive_through ? static_cast<Axis>(road.stop_axis) : Axis::Invalid,
+			roadtype, INVALID_ROADTYPE, StationID{road.facility}, CaptureBuriedRoadStopSpec(road)});
+}
+
 /**
  * Copy all infrastructure of the local company in an area into a blueprint.
  * The blueprint is shrunk to the smallest rectangle containing the copied
@@ -534,54 +681,12 @@ uint CopyAreaToBlueprint(TileArea area, Blueprint &blueprint)
 	blueprint.height = area.h;
 
 	for (TileIndex tile : area) {
-		TileIndexDiffC offset = BlueprintOffset(tile, area.tile);
-
-		/* Surface infrastructure on the viewed level is copied normally. */
+		const TileIndexDiffC offset = BlueprintOffset(tile, area.tile);
 		if (!_underground_rail_view || GetTileMaxZ(tile) <= _rail_slice_level) {
 			CopySurfaceTileToBlueprint(area, tile, offset, blueprint);
-		}
-
-		if (!_underground_rail_view || GetTileMaxZ(tile) <= _rail_slice_level) continue;
-		auto it = FindBuriedTile(_rail_slice_level, tile);
-		if (it == _buried_tracks.end() || it->second.owner != _local_company.base()) continue;
-		const BuriedTrack &rail = it->second;
-		const RailType railtype = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail.label));
-		if (railtype == INVALID_RAILTYPE) continue;
-
-		if (rail.facility != UINT16_MAX) {
-			const StationID facility{rail.facility};
-			if (rail.IsMaintenanceDepot()) {
-				blueprint.rail_depots.push_back({offset, static_cast<DiagDirection>((rail.style >> 1) & 3), railtype});
-			} else {
-				const bool waypoint = Waypoint::GetIfValid(facility) != nullptr;
-				BlueprintSpecRef spec{};
-				if (!waypoint) {
-					const Station *st = Station::GetIfValid(facility);
-					const uint index = rail.style >> 8;
-					if (st != nullptr && index > 0 && index < st->speclist.size() && st->speclist[index].spec != nullptr) {
-						spec = {st->speclist[index].grfid, st->speclist[index].localidx};
-					}
-				}
-				Axis axis = (rail.bits & TRACK_BIT_X) ? Axis::X : Axis::Y;
-				blueprint.station_tiles.push_back({offset, waypoint, axis, railtype, facility, spec});
-			}
 		} else {
-			for (Track track = TRACK_BEGIN; track < TRACK_END; ++track) {
-				if (!HasBit(rail.bits, track)) continue;
-				blueprint.rail_tracks.push_back({offset, track, railtype});
-			}
-		}
-
-		if (rail.signals != 0) {
-			for (Track track = TRACK_BEGIN; track < TRACK_END; ++track) {
-				const Trackdir td = TrackToTrackdir(track);
-				const bool along = rail.signals & (1U << td);
-				const bool against = rail.signals & (1U << ReverseTrackdir(td));
-				if (!along && !against) continue;
-				const SignalType type = HasBit(rail.one_way, track) ? SignalType::PathOneWay : SignalType::Path;
-				const SignalVariant variant = HasBit(rail.semaphore, track) ? SignalVariant::Semaphore : SignalVariant::Electric;
-				blueprint.signals.push_back({offset, track, type, variant, along, against});
-			}
+			CopyBuriedRailTile(blueprint, tile, offset);
+			CopyBuriedRoadTile(blueprint, tile, offset);
 		}
 	}
 
@@ -716,6 +821,17 @@ RoadBits TransformBlueprintRoadBits(RoadBits bits, uint8_t rotation, bool reflec
 		result |= DiagDirToRoadBits(TransformBlueprintDiagDir(dir, rotation, reflected));
 	}
 	return result;
+}
+
+/** Transform road restrictions by following the prohibited direction out of the tile. */
+static DisallowedRoadDirections TransformBlueprintOneWay(DisallowedRoadDirections one_way, RoadBits bits, uint8_t rotation, bool reflected)
+{
+	if (one_way.None() || one_way == DRD_BOTH || (bits != ROAD_X && bits != ROAD_Y)) return one_way;
+	const Axis axis = bits == ROAD_X ? Axis::X : Axis::Y;
+	DiagDirection dir = AxisToDiagDir(axis); // SW/SE travel is southbound.
+	if (one_way == DRD_NORTHBOUND) dir = ReverseDiagDir(dir);
+	const DiagDirection transformed = TransformBlueprintDiagDir(dir, rotation, reflected);
+	return transformed == AxisToDiagDir(DiagDirToAxis(transformed)) ? DRD_SOUTHBOUND : DRD_NORTHBOUND;
 }
 
 /**
@@ -950,8 +1066,17 @@ Blueprint TransformBlueprint(const Blueprint &blueprint, uint8_t rotation, bool 
 		result.tunnel_bridges.push_back(tb);
 	}
 
+	for (BlueprintBridgeStation st : blueprint.bridge_stations) {
+		st.offset = tile_offset(st.offset);
+		st.ramp = tile_offset(st.ramp);
+		st.other_end = tile_offset(st.other_end);
+		SortBlueprintOffsets(st.ramp, st.other_end);
+		result.bridge_stations.push_back(st);
+	}
+
 	for (const BlueprintRoad &road : blueprint.roads) {
-		result.roads.push_back({tile_offset(road.offset), TransformBlueprintRoadBits(road.bits, rotation, reflected), road.roadtype});
+		result.roads.push_back({tile_offset(road.offset), TransformBlueprintRoadBits(road.bits, rotation, reflected), road.roadtype,
+				TransformBlueprintOneWay(road.one_way, road.bits, rotation, reflected)});
 	}
 
 	for (const BlueprintRoadDepot &depot : blueprint.road_depots) {
@@ -977,8 +1102,11 @@ Blueprint TransformBlueprint(const Blueprint &blueprint, uint8_t rotation, bool 
 		result.ship_depots.push_back({a, TransformBlueprintAxis(depot.axis, rotation)});
 	}
 
-	for (const BlueprintStationTile &st : blueprint.station_tiles) {
-		result.station_tiles.push_back({tile_offset(st.offset), st.is_waypoint, TransformBlueprintAxis(st.axis, rotation), st.railtype, st.station, st.spec});
+	for (BlueprintStationTile st : blueprint.station_tiles) {
+		st.offset = tile_offset(st.offset);
+		st.axis = TransformBlueprintAxis(st.axis, rotation);
+		if (st.diagonal_track != INVALID_TRACK) st.diagonal_track = TransformBlueprintTrack(st.diagonal_track, rotation, reflected);
+		result.station_tiles.push_back(st);
 	}
 
 	for (BlueprintRoadStop stop : blueprint.road_stops) {
@@ -1070,6 +1198,10 @@ std::vector<BlueprintStationRect> GroupStationTiles(const Blueprint &blueprint)
 	std::vector<Cell> grid(w * h);
 
 	for (const BlueprintStationTile &st : blueprint.station_tiles) {
+		if (st.diagonal_track != INVALID_TRACK) {
+			result.push_back({st.offset, 1, 1, false, st.axis, st.railtype, st.station, st.spec, st.diagonal_track});
+			continue;
+		}
 		Cell &cell = grid[st.offset.y * w + st.offset.x];
 		cell.present = true;
 		cell.is_waypoint = st.is_waypoint;
@@ -1180,6 +1312,9 @@ BlueprintPasteData PrepareBlueprintPaste(const Blueprint &blueprint, const Bluep
 	});
 	if (!options.with_stations || !options.paste_rail) bp.station_tiles.clear();
 	if (!options.with_stations || !options.paste_road) bp.road_stops.clear();
+	std::erase_if(bp.bridge_stations, [&](const BlueprintBridgeStation &st) {
+		return !options.with_stations || (st.type == StationType::Rail ? !options.paste_rail : !options.paste_road);
+	});
 	if (!options.with_stations || !options.paste_water) {
 		bp.docks.clear();
 		bp.buoys.clear();
@@ -1221,6 +1356,26 @@ static std::vector<TraceRestrictProgramItem> DecodeBlueprintRestriction(const Bl
 	return result;
 }
 
+static TransportType BridgeStationTransport(StationType type)
+{
+	return type == StationType::Rail ? TransportType::Rail : TransportType::Road;
+}
+
+/** Deck tiles must be strictly between the two canonical endpoints of a span. */
+bool BlueprintBridgeStationOffsetsValid(const Blueprint &bp)
+{
+	auto in_bounds = [&](TileIndexDiffC p) { return p.x >= 0 && p.x < bp.width && p.y >= 0 && p.y < bp.height; };
+	std::set<std::pair<int16_t, int16_t>> tiles;
+	for (const auto &st : bp.bridge_stations) {
+		if (st.type != StationType::Rail && st.type != StationType::Bus && st.type != StationType::Truck) return false;
+		if (!in_bounds(st.offset) || !in_bounds(st.ramp) || !in_bounds(st.other_end) || !tiles.emplace(st.offset.x, st.offset.y).second) return false;
+		const bool along_x = st.ramp.y == st.offset.y && st.offset.y == st.other_end.y && st.ramp.x < st.offset.x && st.offset.x < st.other_end.x;
+		const bool along_y = st.ramp.x == st.offset.x && st.offset.x == st.other_end.x && st.ramp.y < st.offset.y && st.offset.y < st.other_end.y;
+		if (!along_x && !along_y) return false;
+	}
+	return true;
+}
+
 /**
  * Check that a (possibly network-received) blueprint only contains offsets
  * within its own bounds and valid values where this file indexes by them.
@@ -1250,12 +1405,20 @@ static bool BlueprintOffsetsValid(const Blueprint &bp)
 	}
 	for (const BlueprintRailDepot &v : bp.rail_depots) if (!ok(v.offset)) return false;
 	for (const BlueprintTunnelBridge &v : bp.tunnel_bridges) if (!ok(v.offset) || !ok(v.other_end)) return false;
-	for (const BlueprintRoad &v : bp.roads) if (!ok(v.offset)) return false;
+	for (const BlueprintRoad &v : bp.roads) {
+		if (!ok(v.offset) || v.roadtype >= ROADTYPE_END || !IsValidRoadBits(v.bits) ||
+				!IsValidDisallowedRoadDirections(v.one_way) ||
+				(v.previous_one_way && !IsValidDisallowedRoadDirections(*v.previous_one_way))) return false;
+	}
 	for (const BlueprintRoadDepot &v : bp.road_depots) if (!ok(v.offset)) return false;
 	for (const BlueprintCanal &v : bp.canals) if (!ok(v.offset)) return false;
 	for (const BlueprintLock &v : bp.locks) if (!ok(v.offset) || !IsValidDiagDirection(v.dir)) return false;
 	for (const BlueprintShipDepot &v : bp.ship_depots) if (!ok(v.offset)) return false;
-	for (const BlueprintStationTile &v : bp.station_tiles) if (!ok(v.offset) || !IsValidAxis(v.axis)) return false;
+	for (const BlueprintStationTile &v : bp.station_tiles) {
+		if (!ok(v.offset) || !IsValidAxis(v.axis)) return false;
+		if (v.diagonal_track != INVALID_TRACK && (v.is_waypoint || v.spec.grfid != GrfID{} ||
+				v.diagonal_track < TRACK_UPPER || !IsValidTrack(v.diagonal_track))) return false;
+	}
 	for (const BlueprintRoadStop &v : bp.road_stops) if (!ok(v.offset) || (v.drive_through ? !IsValidAxis(v.axis) : !IsValidDiagDirection(v.dir))) return false;
 	for (const BlueprintDock &v : bp.docks) if (!ok(v.offset) || !IsValidDiagDirection(v.dir)) return false;
 	for (const BlueprintBuoy &v : bp.buoys) if (!ok(v.offset)) return false;
@@ -1269,7 +1432,7 @@ static bool BlueprintOffsetsValid(const Blueprint &bp)
 				v.offset.x + v.w > bp.width || v.offset.y + v.h > bp.height ||
 				(v.views != 1 && v.views != 2 && v.views != 4) || v.view >= v.views) return false;
 	}
-	return true;
+	return BlueprintBridgeStationOffsetsValid(bp);
 }
 
 /**
@@ -1414,6 +1577,11 @@ void EndBlueprintUndoGroup(bool success)
 	}
 	for (const BlueprintStationTile &v : _undo_group.station_tiles) extend(v.offset);
 	for (const BlueprintRoadStop &v : _undo_group.road_stops) extend(v.offset);
+	for (const BlueprintBridgeStation &v : _undo_group.bridge_stations) {
+		extend(v.offset);
+		extend(v.ramp);
+		extend(v.other_end);
+	}
 	/* Moved corners take part too: an action that only shifts land has no
 	 * elements to derive an area from, and would otherwise be dropped. */
 	for (const auto &[corner, height] : _undo_group_terraform) {
@@ -1461,6 +1629,11 @@ void EndBlueprintUndoGroup(bool success)
 	}
 	for (BlueprintStationTile &v : _undo_group.station_tiles) rebase(v.offset);
 	for (BlueprintRoadStop &v : _undo_group.road_stops) rebase(v.offset);
+	for (BlueprintBridgeStation &v : _undo_group.bridge_stations) {
+		rebase(v.offset);
+		rebase(v.ramp);
+		rebase(v.other_end);
+	}
 	for (BlueprintPortalUndo &v : _undo_group_portals) rebase(v.offset);
 
 	/* Lay the moved corners out as the dense grid the record stores: a corner
@@ -1704,10 +1877,10 @@ void RecordBlueprintUndoCustomAirportTile(TileIndex tile, AirType air_type)
  * @param axis Axis of the platform.
  * @param railtype Rail type of the platform.
  */
-void RecordBlueprintUndoStationTile(TileIndex tile, bool is_waypoint, Axis axis, RailType railtype)
+void RecordBlueprintUndoStationTile(TileIndex tile, bool is_waypoint, Axis axis, RailType railtype, Track diagonal_track)
 {
 	if (!_undo_group_open) return;
-	_undo_group.station_tiles.push_back({UndoGroupPos(tile), is_waypoint, axis, railtype, StationID::Invalid()});
+	_undo_group.station_tiles.push_back({UndoGroupPos(tile), is_waypoint, axis, railtype, StationID::Invalid(), {}, diagonal_track});
 }
 
 /**
@@ -1727,6 +1900,30 @@ void RecordBlueprintUndoRoadStop(TileIndex tile, StationType type, bool drive_th
 {
 	if (!_undo_group_open) return;
 	_undo_group.road_stops.push_back({UndoGroupPos(tile), type, drive_through, dir, axis, INVALID_ROADTYPE, INVALID_ROADTYPE, StationID::Invalid()});
+}
+
+void RecordBlueprintUndoBuriedRailStation(TileIndex tile, int16_t level, bool is_waypoint, Axis axis, RailType railtype, StationID station, Track diagonal_track, bool built_track)
+{
+	if (!_undo_group_open) return;
+	SetBlueprintUndoGroupLevel(level);
+	_undo_group.station_tiles.push_back({UndoGroupPos(tile), is_waypoint, axis, railtype, station, {}, diagonal_track});
+	if (built_track) RecordBlueprintUndoRailTrack(tile, diagonal_track != INVALID_TRACK ? diagonal_track : AxisToTrack(axis), railtype);
+}
+
+void RecordBlueprintUndoBuriedRoad(TileIndex tile, int16_t level, RoadType roadtype, RoadBits added, DisallowedRoadDirections old_one_way, DisallowedRoadDirections one_way)
+{
+	if (!_undo_group_open || (added.None() && old_one_way == one_way)) return;
+	SetBlueprintUndoGroupLevel(level);
+	const auto previous = old_one_way != one_way ? std::optional{old_one_way} : std::nullopt;
+	_undo_group.roads.push_back({UndoGroupPos(tile), added, roadtype, one_way, previous});
+}
+
+void RecordBlueprintUndoBuriedRoadStop(TileIndex tile, int16_t level, RoadStopType type, bool drive_through, DiagDirection dir, RoadType roadtype, StationID station)
+{
+	if (!_undo_group_open) return;
+	SetBlueprintUndoGroupLevel(level);
+	const auto station_type = type == RoadStopType::Truck ? StationType::Truck : StationType::Bus;
+	_undo_group.road_stops.push_back({UndoGroupPos(tile), station_type, drive_through, dir, DiagDirToAxis(dir), roadtype, INVALID_ROADTYPE, station});
 }
 
 /**
@@ -1825,6 +2022,9 @@ void CollectBlueprintUndoTiles(const BlueprintUndoRecord &record, const Blueprin
 		for (const BlueprintCanal &v : bp.canals) add(v.offset);
 		for (const BlueprintBuoy &v : bp.buoys) add(v.offset);
 	}
+	for (const BlueprintBridgeStation &st : bp.bridge_stations) {
+		if (st.type == StationType::Rail ? filters.rail : filters.road) add(st.offset);
+	}
 
 	/* The kinds that cover more than the tile they are anchored at. */
 	for (const BlueprintTunnelBridge &v : bp.tunnel_bridges) {
@@ -1898,6 +2098,9 @@ void FilterBlueprintUndoData(Blueprint &built, const BlueprintUndoFilters &filte
 		built.road_depots.clear();
 		built.road_stops.clear();
 	}
+	std::erase_if(built.bridge_stations, [&](const BlueprintBridgeStation &st) {
+		return st.type == StationType::Rail ? !filters.rail : !filters.road;
+	});
 	if (!filters.water) {
 		built.canals.clear();
 		built.locks.clear();
@@ -1936,6 +2139,70 @@ static bool BlueprintObjectMatches(TileIndex tile, const BlueprintObject &v)
 			object->view == v.view && spec->grf_prop.grfid == v.spec.grfid && spec->grf_prop.local_id == v.spec.local_id;
 }
 
+/** Whether the target is covered at the selected cut, rather than a visible surface tile. */
+static bool IsBlueprintBuriedTarget(TileIndex tile, int16_t level)
+{
+	return level != INT16_MIN && IsValidTile(tile) && GetTileMaxZ(tile) > level;
+}
+
+/** Match the level resolution used by CmdBuriedRoad on a sloped cut. */
+static auto FindBlueprintBuriedRoad(int16_t level, TileIndex tile)
+{
+	return FindBuriedRoadTile(GetUndergroundGround(level, tile).second, tile);
+}
+
+static bool BuriedRoadStopMatches(const BuriedRoad &road, const BlueprintRoadStop &stop)
+{
+	return road.facility != UINT16_MAX && (stop.type == StationType::Bus || stop.type == StationType::Truck) &&
+			road.stop_type == to_underlying(stop.type == StationType::Truck ? RoadStopType::Truck : RoadStopType::Bus) &&
+			(road.stop_kind == 1 ? stop.drive_through && road.stop_axis == to_underlying(stop.axis) :
+					road.stop_kind == 2 && !stop.drive_through && road.bay_dir == stop.dir);
+}
+
+static bool BuriedRailStationMatches(const BuriedTrack &rail, bool waypoint, Axis axis, Track diagonal, StationID station)
+{
+	if (rail.facility == UINT16_MAX) return false;
+	const StationID id{rail.facility};
+	if (station != StationID::Invalid() && station != id) return false;
+	if (waypoint ? !Waypoint::IsValidID(id) : !Station::IsValidID(id)) return false;
+	return diagonal != INVALID_TRACK ? HasBit(rail.platform_bits, diagonal) :
+			rail.platform_bits == 0 && rail.bits == TrackToTrackBits(AxisToTrack(axis));
+}
+
+/** Check the two ends, not just the map tile under the blueprint's anchor. */
+static bool BlueprintSpanMatches(TileIndex ramp, TileIndex end, bool bridge, TransportType type, Owner owner)
+{
+	if (!IsValidTile(ramp) || !IsValidTile(end)) return false;
+	if (!IsTileType(ramp, TileType::TunnelBridge) || !IsTileType(end, TileType::TunnelBridge)) return false;
+	if (!IsTileOwner(ramp, owner) || !IsTileOwner(end, owner) || IsBridge(ramp) != bridge || IsBridge(end) != bridge) return false;
+	return GetTunnelBridgeTransportType(ramp) == type && (bridge ? GetOtherBridgeEnd(ramp) : GetOtherTunnelEnd(ramp)) == end;
+}
+
+static TileIndex GetBlueprintDeckTile(TileIndex origin, const BlueprintBridgeStation &st, Owner owner)
+{
+	const TileIndex tile = TileAddWrap(origin, st.offset.x, st.offset.y);
+	const TileIndex ramp = TileAddWrap(origin, st.ramp.x, st.ramp.y);
+	const TileIndex end = TileAddWrap(origin, st.other_end.x, st.other_end.y);
+	if (!IsValidTile(tile) || !IsBridgeAbove(tile) || !BlueprintSpanMatches(ramp, end, true, BridgeStationTransport(st.type), owner)) return INVALID_TILE;
+	return GetNorthernBridgeEnd(tile) == ramp ? tile : INVALID_TILE;
+}
+
+static const Station *GetBlueprintDeckStation(TileIndex tile, TileIndex ramp, StationType type)
+{
+	if (type == StationType::Rail) return GetBridgePlatform(tile);
+	const auto stop = GetBridgeRoadStop(tile);
+	const auto expected = type == StationType::Truck ? RoadStopType::Truck : RoadStopType::Bus;
+	return stop.rs != nullptr && stop.rs->deck_ramp == ramp && stop.type == expected ? stop.st : nullptr;
+}
+
+static bool BlueprintDeckStationMatches(TileIndex origin, const BlueprintBridgeStation &st, Owner owner)
+{
+	const TileIndex tile = GetBlueprintDeckTile(origin, st, owner);
+	if (tile == INVALID_TILE) return false;
+	const Station *station = GetBlueprintDeckStation(tile, GetNorthernBridgeEnd(tile), st.type);
+	return station != nullptr && station->index == st.station && station->owner == owner && CaptureBridgeStationSpec(*station, tile, st.type) == st.spec;
+}
+
 /**
  * Drop from a record everything an undo has actually taken off the map.
  * Unremoved items stay undoable when only part of an action succeeded.
@@ -1963,6 +2230,7 @@ static void TrimBlueprintUndoRecord(BlueprintUndoRecord &record)
 			return it == _buried_tracks.end() || it->second.owner != _local_company.base() ||
 					!HasBit(it->second.bits, v.track);
 		}
+		if (IsDiagonalRailStationTile(t)) return !(ours(t) && HasBit(GetRailStationTrackBits(t), v.track));
 		return !(IsPlainRailTile(t) && ours(t) && HasTrack(t, v.track));
 	});
 	std::erase_if(record.portals, [&](const BlueprintPortalUndo &v) {
@@ -1975,29 +2243,64 @@ static void TrimBlueprintUndoRecord(BlueprintUndoRecord &record)
 	std::erase_if(bp.signals, [&](const BlueprintSignal &v) {
 		if (!on_map(v.offset)) return true;
 		TileIndex t = target(v.offset);
-		return !(IsTileType(t, TileType::Railway) && ours(t) && HasSignalOnTrack(t, v.track));
+		return !(ours(t) && HasSignalOnTrack(t, v.track));
 	});
 	std::erase_if(bp.rail_depots, [&](const BlueprintRailDepot &v) {
-		return !on_map(v.offset) || !IsRailDepotTile(target(v.offset)) || !ours(target(v.offset));
+		if (!on_map(v.offset)) return true;
+		const TileIndex t = target(v.offset);
+		if (IsBlueprintBuriedTarget(t, record.underground_level)) {
+			const auto it = _buried_tracks.find({record.underground_level, t});
+			return it == _buried_tracks.end() || it->second.depot == UINT16_MAX ||
+					it->second.owner != _local_company.base() || it->second.depot_facing != v.dir;
+		}
+		return !IsRailDepotTile(t) || !ours(t);
 	});
 	std::erase_if(bp.road_depots, [&](const BlueprintRoadDepot &v) {
-		return !on_map(v.offset) || !IsRoadDepotTile(target(v.offset)) || !ours(target(v.offset));
+		if (!on_map(v.offset)) return true;
+		const TileIndex t = target(v.offset);
+		if (IsBlueprintBuriedTarget(t, record.underground_level)) {
+			const auto it = _buried_roads.find({record.underground_level, t});
+			return it == _buried_roads.end() || it->second.depot == UINT16_MAX ||
+					it->second.owner != _local_company.base() || it->second.depot_facing != v.dir;
+		}
+		return !IsRoadDepotTile(t) || !ours(t);
 	});
 	std::erase_if(bp.roads, [&](const BlueprintRoad &v) {
 		if (!on_map(v.offset)) return true;
-		return (GetAnyRoadBits(target(v.offset), GetRoadTramType(v.roadtype)) & v.bits) == ROAD_NONE;
+		const TileIndex t = target(v.offset);
+		if (!RoadTypeIsTram(v.roadtype) && IsBlueprintBuriedTarget(t, record.underground_level)) {
+			const auto it = FindBlueprintBuriedRoad(record.underground_level, t);
+			if (it == _buried_roads.end() || it->second.owner != _local_company.base() || it->second.roadtype != static_cast<uint8_t>(v.roadtype)) return true;
+			const bool direction_left = v.previous_one_way && it->second.one_way == v.one_way && v.one_way != *v.previous_one_way;
+			return (static_cast<RoadBits>(it->second.bits) & v.bits).None() && !direction_left;
+		}
+		return (GetAnyRoadBits(t, GetRoadTramType(v.roadtype)) & v.bits) == ROAD_NONE;
 	});
 	std::erase_if(bp.tunnel_bridges, [&](const BlueprintTunnelBridge &v) {
-		return !on_map(v.offset) || !IsTileType(target(v.offset), TileType::TunnelBridge) || !ours(target(v.offset));
+		return !on_map(v.offset) || !on_map(v.other_end) || !BlueprintSpanMatches(target(v.offset), target(v.other_end), v.is_bridge, v.transport, _local_company);
+	});
+	std::erase_if(bp.bridge_stations, [&](const BlueprintBridgeStation &st) {
+		return !BlueprintDeckStationMatches(origin, st, _local_company);
 	});
 	std::erase_if(bp.station_tiles, [&](const BlueprintStationTile &v) {
 		if (!on_map(v.offset)) return true;
 		TileIndex t = target(v.offset);
-		return !((v.is_waypoint ? IsRailWaypointTile(t) : IsRailStationTile(t)) && ours(t));
+		if (IsBlueprintBuriedTarget(t, record.underground_level)) {
+			const auto it = _buried_tracks.find({record.underground_level, t});
+			return it == _buried_tracks.end() || it->second.owner != _local_company.base() ||
+					!BuriedRailStationMatches(it->second, v.is_waypoint, v.axis, v.diagonal_track, v.station);
+		}
+		if (IsDiagonalRailStationTile(t)) return !(ours(t) && v.diagonal_track != INVALID_TRACK && HasBit(GetRailStationPlatformBits(t), v.diagonal_track));
+		return !(v.diagonal_track == INVALID_TRACK && (v.is_waypoint ? IsRailWaypointTile(t) : IsRailStationTile(t)) && ours(t));
 	});
 	std::erase_if(bp.road_stops, [&](const BlueprintRoadStop &v) {
 		if (!on_map(v.offset)) return true;
 		TileIndex t = target(v.offset);
+		if (IsBlueprintBuriedTarget(t, record.underground_level)) {
+			const auto it = FindBlueprintBuriedRoad(record.underground_level, t);
+			return it == _buried_roads.end() || it->second.owner != _local_company.base() || !BuriedRoadStopMatches(it->second, v) ||
+					(v.station != StationID::Invalid() && v.station.base() != it->second.facility);
+		}
 		return !(IsAnyRoadStopTile(t) && ours(t));
 	});
 	std::erase_if(bp.canals, [&](const BlueprintCanal &v) {
@@ -2153,6 +2456,277 @@ static bool BlueprintDoCommand(BlueprintCommandState &state, DoCommandFlags flag
 	return BlueprintDoPart(state, flags, [&](DoCommandFlags child_flags) { return Command<Tcmd>::Do(child_flags, args...); });
 }
 
+/** Geometry classification for a complete station command; do not split a rectangle across layers. */
+static std::optional<bool> IsBlueprintBuriedStationRect(TileIndex origin, int16_t level, const BlueprintStationRect &rect)
+{
+	const TileIndex start = TileAddWrap(origin, rect.offset.x, rect.offset.y);
+	const TileIndex end = TileAddWrap(origin, rect.offset.x + rect.w - 1, rect.offset.y + rect.h - 1);
+	if (!IsValidTile(start) || !IsValidTile(end)) return std::nullopt;
+	if (level == INT16_MIN) return false;
+	const bool buried = IsBlueprintBuriedTarget(start, level);
+	for (TileIndex tile : TileArea(start, end)) {
+		if (IsBlueprintBuriedTarget(tile, level) != buried) return std::nullopt;
+	}
+	return buried;
+}
+
+struct BlueprintBuriedStationPart {
+	TileArea area;
+	StationID original;
+	const BlueprintStationRect *rail = nullptr;
+	const BlueprintRoadStop *road = nullptr;
+};
+
+/** Find an owned station underneath a compatible part of the blueprint. */
+static StationID FindBlueprintBuriedStationOverlap(const BlueprintBuriedStationPart &part, int16_t level)
+{
+	if (part.road != nullptr) {
+		const auto road = FindBlueprintBuriedRoad(level, part.area.tile);
+		if (road != _buried_roads.end() && road->second.owner == _current_company.base() &&
+				road->second.roadtype == static_cast<uint8_t>(part.road->roadtype) && BuriedRoadStopMatches(road->second, *part.road) &&
+				CaptureBuriedRoadStopSpec(road->second) == part.road->spec) return StationID{road->second.facility};
+		return NEW_STATION;
+	}
+
+	for (TileIndex tile : part.area) {
+		const auto it = _buried_tracks.find({level, tile});
+		if (it == _buried_tracks.end() || it->second.owner != _current_company.base() || it->second.facility == UINT16_MAX) continue;
+		const BuriedTrack &rail = it->second;
+		const StationID id{rail.facility};
+		if (part.rail->is_waypoint ? !Waypoint::IsValidID(id) : !Station::IsValidID(id)) continue;
+		if (GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail.label)) != part.rail->railtype) continue;
+		if (part.rail->diagonal_track != INVALID_TRACK) {
+			if (rail.platform_bits != 0 && HasBit(rail.bits, part.rail->diagonal_track)) return id;
+		} else if (rail.platform_bits == 0 && rail.bits == TrackToTrackBits(AxisToTrack(part.rail->axis)) && CaptureBuriedRailSpec(rail) == part.rail->spec) {
+			return id;
+		}
+	}
+	return NEW_STATION;
+}
+
+/** Build one buried part without retrying a failed join as a new station. */
+static StationID PasteBlueprintBuriedStationPart(BlueprintCommandState &state, DoCommandFlags flags, int16_t level,
+		const BlueprintBuriedStationPart &part, StationID join)
+{
+	const TileIndex start = part.area.tile;
+	const bool execute = flags.Test(DoCommandFlag::Execute);
+	if (const auto *stop = part.road; stop != nullptr) {
+		const RoadStopSpec *spec = stop->spec.grfid.Empty() ? nullptr : RoadStopClass::GetByGrf(stop->spec.grfid, stop->spec.local_id);
+		const DiagDirection dir = stop->drive_through ? AxisToDiagDir(stop->axis) : stop->dir;
+		const auto stop_type = stop->type == StationType::Truck ? RoadStopType::Truck : RoadStopType::Bus;
+		if (!BlueprintDoCommand<Commands::BuriedRoadStation>(state, flags, start, start, level, stop->drive_through ? 1 : 2,
+				static_cast<uint8_t>(stop->roadtype), to_underlying(stop_type), to_underlying(dir), false,
+				spec == nullptr ? ROADSTOP_CLASS_DFLT : spec->class_index, spec == nullptr ? uint16_t{0} : spec->index, join) || !execute) return NEW_STATION;
+		const auto road = FindBlueprintBuriedRoad(level, start);
+		return road == _buried_roads.end() ? NEW_STATION : StationID{road->second.facility};
+	}
+
+	const BlueprintStationRect &rect = *part.rail;
+	const StationSpec *spec = rect.spec.grfid.Empty() ? nullptr : StationClass::GetByGrf(rect.spec.grfid, rect.spec.local_id);
+	const StationClassID cls = spec != nullptr ? spec->class_index : (rect.is_waypoint ? STAT_CLASS_WAYP : STAT_CLASS_DFLT);
+	const uint16_t spec_index = spec != nullptr ? spec->index : 0;
+	const TileIndex end = TileAddXY(start, part.area.w - 1, part.area.h - 1);
+	if (!BlueprintDoCommand<Commands::BuriedFacility>(state, flags, start, end, level, rect.axis, cls, spec_index,
+			rect.railtype, join, true, rect.diagonal_track) || !execute) return NEW_STATION;
+	const auto built = _buried_tracks.find({level, start});
+	return built == _buried_tracks.end() ? NEW_STATION : StationID{built->second.facility};
+}
+
+/** Build a copied station from an overlap or a new anchor, then its adjoining parts.
+ * Rail and road parts share a station ID and can connect one another when distant joining is off. */
+static void PasteBlueprintBuriedStations(BlueprintCommandState &state, DoCommandFlags flags, TileIndex origin, int16_t level,
+		const std::vector<BlueprintStationRect> &rects, const std::vector<std::optional<bool>> &buried_rects,
+		const std::vector<BlueprintRoadStop> &stops, std::map<StationID, StationID> &station_ids)
+{
+	if (level == INT16_MIN) return;
+	std::vector<BlueprintBuriedStationPart> parts;
+	for (size_t i = 0; i < rects.size(); ++i) {
+		if (!buried_rects[i].value_or(false)) continue;
+		const auto &rect = rects[i];
+		const TileIndex start = TileAddXY(origin, rect.offset.x, rect.offset.y);
+		if (rect.is_waypoint) {
+			/* Each waypoint command builds one slice along the track axis. */
+			const uint slices = rect.axis == Axis::X ? rect.w : rect.h;
+			for (uint s = 0; s < slices; ++s) {
+				const TileIndex tile = TileAddXY(start, rect.axis == Axis::X ? s : 0, rect.axis == Axis::Y ? s : 0);
+				parts.push_back({TileArea(tile, rect.axis == Axis::X ? 1 : rect.w, rect.axis == Axis::Y ? 1 : rect.h), rect.station, &rect});
+			}
+		} else {
+			parts.push_back({TileArea(start, rect.w, rect.h), rect.station, &rect});
+		}
+	}
+	for (const auto &stop : stops) {
+		const TileIndex tile = TileAddWrap(origin, stop.offset.x, stop.offset.y);
+		if (!IsBlueprintBuriedTarget(tile, level) || (stop.type != StationType::Bus && stop.type != StationType::Truck) || stop.roadtype == INVALID_ROADTYPE) continue;
+		parts.push_back({TileArea(tile, 1, 1), stop.station, nullptr, &stop});
+	}
+
+	std::multimap<TileIndex, size_t> parts_by_tile;
+	std::vector<size_t> order;
+	std::vector<bool> queued(parts.size());
+	auto enqueue = [&](size_t i) {
+		if (queued[i]) return;
+		queued[i] = true;
+		order.push_back(i);
+	};
+	auto has_source = [](StationID id) { return id != StationID::Invalid() && id != NEW_STATION; };
+	std::set<StationID> used_overlaps;
+	for (size_t i = 0; i < parts.size(); ++i) {
+		const auto &part = parts[i];
+		if (!has_source(part.original)) continue;
+		for (TileIndex tile : part.area) parts_by_tile.emplace(tile, i);
+		const StationID existing = FindBlueprintBuriedStationOverlap(part, level);
+		if (existing == NEW_STATION) continue;
+		if (!station_ids.contains(part.original) && used_overlaps.insert(existing).second) station_ids.emplace(part.original, existing);
+		if (auto it = station_ids.find(part.original); it != station_ids.end() && it->second == existing) enqueue(i);
+	}
+
+	size_t next = 0;
+	auto enqueue_neighbours = [&] {
+		for (; next < order.size(); ++next) {
+			const auto &part = parts[order[next]];
+			if (!has_source(part.original)) continue;
+			TileArea near = part.area;
+			near.Expand(1);
+			for (TileIndex tile : near) {
+				const auto [begin, end] = parts_by_tile.equal_range(tile);
+				for (auto it = begin; it != end; ++it) {
+					if (parts[it->second].original == part.original) enqueue(it->second);
+				}
+			}
+		}
+	};
+	enqueue_neighbours();
+	for (size_t i = 0; i < parts.size(); ++i) {
+		enqueue(i);
+		enqueue_neighbours();
+	}
+	for (size_t i : order) {
+		const auto &part = parts[i];
+		const auto it = station_ids.find(part.original);
+		const StationID built = PasteBlueprintBuriedStationPart(state, flags, level, part, it == station_ids.end() ? NEW_STATION : it->second);
+		if (built != NEW_STATION && has_source(part.original)) station_ids.try_emplace(part.original, built);
+	}
+}
+
+using BlueprintBridgeKey = std::pair<int16_t, int16_t>;
+using BlueprintBridgeSpans = std::map<BlueprintBridgeKey, const BlueprintTunnelBridge *>;
+
+static const BlueprintTunnelBridge *GetBlueprintSupportingBridge(const BlueprintBridgeSpans &spans, const BlueprintBridgeStation &st)
+{
+	const auto it = spans.find({st.ramp.x, st.ramp.y});
+	if (it == spans.end() || it->second->other_end != st.other_end || it->second->transport != BridgeStationTransport(st.type)) return nullptr;
+	return it->second;
+}
+
+/** Build deck facilities only over their own supporting span, never at ground level. */
+static void PasteBlueprintBridgeStations(BlueprintCommandState &state, DoCommandFlags flags, TileIndex origin, const Blueprint &bp,
+		const BlueprintBridgeSpans &spans, std::map<StationID, StationID> &station_ids)
+{
+	struct Part {
+		TileArea area;
+		Axis axis;
+		StationType type;
+		StationID original;
+		BlueprintSpecRef spec;
+		bool built = false;
+	};
+	std::map<TileIndex, const BlueprintBridgeStation *> pending;
+	std::map<int, Blueprint> rail_by_height;
+	for (const auto &st : bp.bridge_stations) {
+		const TileIndex tile = GetBlueprintDeckTile(origin, st, _current_company);
+		if (tile == INVALID_TILE) continue;
+		const TileIndex ramp = GetNorthernBridgeEnd(tile);
+		const auto &bridge = *GetBlueprintSupportingBridge(spans, st);
+		const bool rail = st.type == StationType::Rail;
+		if (rail ? GetRailType(ramp) != bridge.railtype :
+				(bridge.roadtype != INVALID_ROADTYPE && GetRoadTypeRoad(ramp) != bridge.roadtype) ||
+				(bridge.tramtype != INVALID_ROADTYPE && GetRoadTypeTram(ramp) != bridge.tramtype)) continue;
+
+		if (const Station *existing = GetBlueprintDeckStation(tile, ramp, st.type); existing != nullptr) {
+			/* Reuse a matching platform, but do not overwrite or record it for undo. */
+			if (existing->owner == _current_company && CaptureBridgeStationSpec(*existing, tile, st.type) == st.spec &&
+					std::ranges::none_of(station_ids, [&](const auto &ids) { return ids.first != st.station && ids.second == existing->index; })) {
+				station_ids.try_emplace(st.station, existing->index);
+			}
+			continue;
+		}
+		if (rail ? GetBridgeWaypoint(tile) != nullptr : GetBridgeRoadStop(tile).rs != nullptr) continue;
+		pending.emplace(tile, &st);
+		if (rail) {
+			/* Group parallel platforms only at the same deck height. The bridge
+			 * supplies the rail type, which need not be the same on every row. */
+			auto &layers = rail_by_height[GetBridgeHeight(ramp)];
+			layers.width = bp.width;
+			layers.height = bp.height;
+			layers.station_tiles.push_back({st.offset, false, GetBridgeAxis(tile), INVALID_RAILTYPE, st.station, st.spec});
+		}
+	}
+
+	std::vector<Part> parts;
+	for (const auto &[height, layer] : rail_by_height) {
+		for (const auto &rect : GroupStationTiles(layer)) {
+			parts.push_back({TileArea(TileAddXY(origin, rect.offset.x, rect.offset.y), rect.w, rect.h), rect.axis,
+					StationType::Rail, rect.station, rect.spec});
+		}
+	}
+
+	std::set<TileIndex> grouped;
+	for (const auto &[tile, st] : pending) {
+		if (st->type == StationType::Rail || grouped.contains(tile)) continue;
+		const Axis axis = GetBridgeAxis(tile);
+		const auto step = TileOffsByAxis(axis);
+		uint8_t length = 1;
+		for (TileIndex next = tile + step; length < UINT8_MAX; next += step) {
+			const auto it = pending.find(next);
+			if (it == pending.end()) break;
+			const auto &other = *it->second;
+			if (other.ramp != st->ramp || other.type != st->type || other.station != st->station || other.spec != st->spec) break;
+			grouped.insert(next);
+			++length;
+		}
+		parts.push_back({TileArea(tile, axis == Axis::X ? length : 1, axis == Axis::Y ? length : 1), axis, st->type, st->station, st->spec});
+	}
+
+	/* A locally joined part may become reachable only after another part is
+	 * built. Retry it without falling back to a different station. */
+	bool progress;
+	do {
+		progress = false;
+		for (Part &part : parts) {
+			if (part.built) continue;
+			const TileIndex tile = part.area.tile;
+			const uint8_t length = part.axis == Axis::X ? part.area.w : part.area.h;
+			const uint8_t tracks = part.axis == Axis::X ? part.area.h : part.area.w;
+			const auto it = station_ids.find(part.original);
+			const StationID join = it == station_ids.end() ? NEW_STATION : it->second;
+			bool built;
+			if (part.type == StationType::Rail) {
+				const StationSpec *spec = part.spec.grfid.Empty() ? nullptr : StationClass::GetByGrf(part.spec.grfid, part.spec.local_id);
+				built = BlueprintDoCommand<Commands::BridgePlatform>(state, flags, tile, length, false, join, true,
+						spec == nullptr ? STAT_CLASS_DFLT : spec->class_index, spec == nullptr ? uint16_t{0} : spec->index, tracks);
+			} else {
+				const RoadStopSpec *spec = part.spec.grfid.Empty() ? nullptr : RoadStopClass::GetByGrf(part.spec.grfid, part.spec.local_id);
+				const auto type = part.type == StationType::Truck ? RoadStopType::Truck : RoadStopType::Bus;
+				built = BlueprintDoCommand<Commands::BridgeRoadStop>(state, flags, tile, length, false, type, join, true,
+						spec == nullptr ? ROADSTOP_CLASS_DFLT : spec->class_index, spec == nullptr ? uint16_t{0} : spec->index);
+			}
+			if (!built || !flags.Test(DoCommandFlag::Execute)) continue;
+			const Station *station = GetBlueprintDeckStation(tile, GetNorthernBridgeEnd(tile), part.type);
+			if (station == nullptr) continue;
+			station_ids.try_emplace(part.original, station->index);
+			part.built = true;
+			progress = true;
+			if (!_undo_group_open) continue;
+			for (TileIndex added : part.area) {
+				const TileIndex ramp = GetNorthernBridgeEnd(added);
+				_undo_group.bridge_stations.push_back({UndoGroupPos(added), UndoGroupPos(ramp), UndoGroupPos(GetOtherBridgeEnd(ramp)),
+						part.type, station->index, CaptureBridgeStationSpec(*station, added, part.type)});
+			}
+		}
+	} while (progress);
+}
+
 /** Resolve a stable signal identity against the current game's style slots. */
 std::optional<uint8_t> ResolveBlueprintSignalStyle(const BlueprintSpecRef &spec)
 {
@@ -2206,20 +2780,39 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 	for (const BlueprintSignal &sig : bp.signals) {
 		if (!ResolveBlueprintSignalStyle(sig.spec).has_value()) return CommandCost(STR_BLUEPRINT_ERROR_MISSING_SIGNAL_STYLE);
 	}
-	/* Reserve enough pool capacity before any building. This is deterministic and
-	 * prevents a large paste from leaving newly built signals without programs. */
-	const size_t program_count = std::count_if(bp.signals.begin(), bp.signals.end(), [](const BlueprintSignal &signal) {
-		return !signal.restriction_items.empty();
-	});
-	if (!TraceRestrictProgram::CanAllocateItem(program_count)) return CMD_ERROR;
 	/* Check required styles before changing any landscape or building tracks. */
 	for (const BlueprintStationTile &st : bp.station_tiles) {
-		if (st.spec.grfid != GrfID{} && StationClass::GetByGrf(st.spec.grfid, st.spec.local_id) == nullptr) return CommandCost(STR_BLUEPRINT_ERROR_MISSING_NEWGRF);
+		if (st.spec.grfid.Empty()) continue;
+		const StationSpec *spec = StationClass::GetByGrf(st.spec.grfid, st.spec.local_id);
+		if (spec == nullptr) return CommandCost(STR_BLUEPRINT_ERROR_MISSING_NEWGRF);
+		if (IsWaypointClass(*StationClass::Get(spec->class_index)) != st.is_waypoint) return CMD_ERROR;
 	}
 	for (const BlueprintRoadStop &stop : bp.road_stops) {
-		if (stop.spec.grfid != GrfID{} && RoadStopClass::GetByGrf(stop.spec.grfid, stop.spec.local_id) == nullptr) return CommandCost(STR_BLUEPRINT_ERROR_MISSING_NEWGRF);
+		if (stop.spec.grfid.Empty()) continue;
+		const RoadStopSpec *spec = RoadStopClass::GetByGrf(stop.spec.grfid, stop.spec.local_id);
+		if (spec == nullptr) return CommandCost(STR_BLUEPRINT_ERROR_MISSING_NEWGRF);
+		if (IsWaypointClass(*RoadStopClass::Get(spec->class_index)) != (stop.type == StationType::RoadWaypoint)) return CMD_ERROR;
 	}
 
+	BlueprintBridgeSpans bridge_spans;
+	if (!bp.bridge_stations.empty()) {
+		for (const auto &bridge : bp.tunnel_bridges) {
+			if (bridge.is_bridge) bridge_spans.try_emplace({bridge.offset.x, bridge.offset.y}, &bridge);
+		}
+		for (const auto &st : bp.bridge_stations) {
+			if (GetBlueprintSupportingBridge(bridge_spans, st) == nullptr) return CMD_ERROR;
+			if (st.spec.grfid.Empty()) continue;
+			if (st.type == StationType::Rail) {
+				const StationSpec *spec = StationClass::GetByGrf(st.spec.grfid, st.spec.local_id);
+				if (spec == nullptr) return CommandCost(STR_BLUEPRINT_ERROR_MISSING_NEWGRF);
+				if (IsWaypointClass(*StationClass::Get(spec->class_index))) return CMD_ERROR;
+			} else {
+				const RoadStopSpec *spec = RoadStopClass::GetByGrf(st.spec.grfid, st.spec.local_id);
+				if (spec == nullptr) return CommandCost(STR_BLUEPRINT_ERROR_MISSING_NEWGRF);
+				if (IsWaypointClass(*RoadStopClass::Get(spec->class_index))) return CMD_ERROR;
+			}
+		}
+	}
 	std::vector<BlueprintStationRect> station_rects = GroupStationTiles(bp);
 
 	BlueprintCommandState state{GetAvailableMoneyForCommand()};
@@ -2234,16 +2827,11 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 	};
 	/* In an underground view only tiles actually covered by terrain are pasted
 	 * into the viewed slice; same-level surface tiles stay surface commands. */
-	auto buried_target = [&](TileIndex tile) {
-		return data.underground_level != INT16_MIN && GetTileMaxZ(tile) > data.underground_level;
-	};
+	auto buried_target = [&](TileIndex tile) { return IsBlueprintBuriedTarget(tile, data.underground_level); };
 
-	/* What actually goes in, so that this paste can be undone later. Filled on
-	 * every run and only handed to the undo stack when this run really executes;
-	 * a discarded record on a cost-estimate run is cheaper than gating each of
-	 * the build sites below. */
+	/* Helpers for surface parts must keep their approach roads on the surface. */
 	auto paste_road = [&](TileIndexDiffC offset, RoadBits bits, RoadType roadtype) {
-		return BlueprintDoCommand<CMD_BUILD_ROAD>(state, flags, target_tile(offset), bits, roadtype, DisallowedRoadDirections{}, TownID::Invalid(), BuildRoadFlags{});
+		return BlueprintDoCommand<CMD_BUILD_ROAD>(state, flags, target_tile(offset), bits, roadtype, DRD_NONE, TownID::Invalid(), BuildRoadFlags{});
 	};
 
 	if (data.terraform_mode != BlueprintTerraformMode::None) {
@@ -2352,7 +2940,6 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 			BlueprintDoCommand<CMD_BUILD_SINGLE_RAIL>(state, flags, tile, rt.railtype, rt.track, BuildRailTrackFlags{});
 		}
 	}
-	std::vector<const BlueprintSignal *> built_signals;
 	for (const BlueprintSignal &sig : bp.signals) {
 		if (!tile_valid(sig.offset)) continue;
 		Trackdir td = TrackToTrackdir(sig.track);
@@ -2367,19 +2954,9 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 		}
 		/* No Convert flag: the paste lays the track first, so there is never an
 		 * existing signal to convert and Convert would be rejected as "no signals". */
-		if (BlueprintDoCommand<CMD_BUILD_SINGLE_SIGNAL>(state, flags, signal_tile, sig.track, sig.type, sig.variant,
-				*ResolveBlueprintSignalStyle(sig.spec), 1, BuildSignalFlags::None, SignalCycleGroups{}, 0, signals_copy)) built_signals.push_back(&sig);
+		BlueprintDoCommand<CMD_BUILD_SINGLE_SIGNAL>(state, flags, signal_tile, sig.track, sig.type, sig.variant,
+				*ResolveBlueprintSignalStyle(sig.spec), 1, BuildSignalFlags::None, SignalCycleGroups{}, 0, signals_copy);
 	}
-	for (const BlueprintRailDepot &depot : bp.rail_depots) {
-		if (!tile_valid(depot.offset)) continue;
-		TileIndex tile = target_tile(depot.offset);
-		if (buried_target(tile)) {
-			BlueprintDoCommand<Commands::BuriedRailDepot>(state, flags, tile, data.underground_level, depot.dir, depot.railtype);
-		} else {
-			BlueprintDoCommand<CMD_BUILD_TRAIN_DEPOT>(state, flags, tile, depot.railtype, depot.dir);
-		}
-	}
-
 	for (const BlueprintTunnelBridge &tb : bp.tunnel_bridges) {
 		if (!tile_valid(tb.offset) || !tile_valid(tb.other_end)) continue;
 
@@ -2404,17 +2981,51 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 		}
 	}
 
+	for (const BlueprintRailDepot &depot : bp.rail_depots) {
+		if (!tile_valid(depot.offset)) continue;
+		TileIndex tile = target_tile(depot.offset);
+		if (buried_target(tile)) {
+			BlueprintDoCommand<Commands::BuildBuriedRailDepot>(state, flags, tile, data.underground_level, depot.railtype, depot.dir);
+		} else {
+			BlueprintDoCommand<CMD_BUILD_TRAIN_DEPOT>(state, flags, tile, depot.railtype, depot.dir);
+		}
+	}
 	for (const BlueprintRoad &road : bp.roads) {
-		if (!tile_valid(road.offset)) continue;
-		paste_road(road.offset, road.bits, road.roadtype);
+		if (!tile_valid(road.offset) || road.bits.None()) continue;
+		const TileIndex tile = target_tile(road.offset);
+		if (!buried_target(tile) || RoadTypeIsTram(road.roadtype)) {
+			paste_road(road.offset, road.bits, road.roadtype);
+			continue;
+		}
+		const auto existing = FindBlueprintBuriedRoad(data.underground_level, tile);
+		const auto one_way = existing == _buried_roads.end() ? DRD_NONE : existing->second.one_way;
+		/* Older blueprints and ordinary two-way pieces do not overwrite an existing restriction. */
+		const auto toggle = road.one_way.Any() ? one_way ^ road.one_way : DRD_NONE;
+		BlueprintDoCommand<Commands::BuriedRoad>(state, flags, tile, tile, static_cast<uint8_t>(road.roadtype),
+				road.bits.base(), data.underground_level, false, toggle);
 	}
 	for (const BlueprintRoadDepot &depot : bp.road_depots) {
 		if (!tile_valid(depot.offset)) continue;
-		BlueprintDoCommand<CMD_BUILD_ROAD_DEPOT>(state, flags, target_tile(depot.offset), depot.roadtype, depot.dir);
+		TileIndex tile = target_tile(depot.offset);
+		if (buried_target(tile)) {
+			if (RoadTypeIsTram(depot.roadtype)) continue;
+			BlueprintDoCommand<Commands::BuildBuriedRoadDepot>(state, flags, tile, data.underground_level, depot.roadtype, depot.dir);
+		} else {
+			BlueprintDoCommand<CMD_BUILD_ROAD_DEPOT>(state, flags, tile, depot.roadtype, depot.dir);
+		}
 	}
 
 	/* Parts of one original station are joined into one new station again. */
 	std::map<StationID, StationID> new_station_ids;
+	std::vector<std::optional<bool>> buried_rects;
+	buried_rects.reserve(station_rects.size());
+	for (const auto &rect : station_rects) buried_rects.push_back(IsBlueprintBuriedStationRect(origin, data.underground_level, rect));
+	PasteBlueprintBuriedStations(state, flags, origin, data.underground_level, station_rects, buried_rects, bp.road_stops, new_station_ids);
+	std::set<StationID> deck_groups;
+	if (!bp.bridge_stations.empty()) {
+		PasteBlueprintBridgeStations(state, flags, origin, bp, bridge_spans, new_station_ids);
+		for (const auto &st : bp.bridge_stations) deck_groups.insert(st.station);
+	}
 	auto join_target = [&](StationID original) {
 		auto it = new_station_ids.find(original);
 		return it == new_station_ids.end() ? NEW_STATION : it->second;
@@ -2422,16 +3033,65 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 	auto register_new_station = [&](StationID original, TileIndexDiffC offset) {
 		if (!flags.Test(DoCommandFlag::Execute) || new_station_ids.contains(original)) return;
 		TileIndex tile = target_tile(offset);
-		if (buried_target(tile)) {
-			auto it = FindBuriedTile(data.underground_level, tile);
-			if (it != _buried_tracks.end() && it->second.facility != UINT16_MAX) new_station_ids[original] = StationID{it->second.facility};
-			return;
-		}
 		if (IsTileType(tile, TileType::Station)) new_station_ids[original] = GetStationIndex(tile);
 	};
 
-	for (const BlueprintStationRect &rect : station_rects) {
+	/* Visit touching parts of a copied rail station from an existing overlap,
+	 * or from the first piece in an empty site. A local join then has a built
+	 * neighbour even when distant joining is disabled. */
+	std::vector<size_t> station_order;
+	std::vector<bool> queued(station_rects.size());
+	std::vector<StationID> rail_station_ids(station_rects.size(), NEW_STATION);
+	std::multimap<std::pair<int, int>, size_t> rects_by_tile;
+	auto enqueue = [&](size_t index) {
+		if (queued[index]) return;
+		queued[index] = true;
+		station_order.push_back(index);
+	};
+	for (size_t index = 0; index < station_rects.size(); ++index) {
+		const auto &rect = station_rects[index];
+		if (buried_rects[index] != false || rect.is_waypoint) continue;
+		for (int y = rect.offset.y; y < rect.offset.y + rect.h; ++y) {
+			for (int x = rect.offset.x; x < rect.offset.x + rect.w; ++x) rects_by_tile.emplace(std::pair{x, y}, index);
+		}
 		if (!tile_valid(rect.offset)) continue;
+		const TileIndex tile = target_tile(rect.offset);
+		if (!IsRailStationTile(tile) || !IsTileOwner(tile, _current_company)) continue;
+		if (rect.diagonal_track != INVALID_TRACK ?
+				IsDiagonalRailStationTile(tile) && HasBit(GetRailStationTrackBits(tile), rect.diagonal_track) &&
+						GetRailTypeByTrack(tile, rect.diagonal_track) == rect.railtype :
+				!IsDiagonalRailStationTile(tile) && GetRailStationAxis(tile) == rect.axis && GetRailType(tile) == rect.railtype) {
+			rail_station_ids[index] = GetStationIndex(tile);
+			register_new_station(rect.station, rect.offset);
+			enqueue(index);
+		}
+	}
+	auto visit_nearby_rects = [&](const BlueprintStationRect &rect, auto visit) {
+		for (int y = rect.offset.y - 1; y <= rect.offset.y + rect.h; ++y) {
+			for (int x = rect.offset.x - 1; x <= rect.offset.x + rect.w; ++x) {
+				auto [begin, end] = rects_by_tile.equal_range({x, y});
+				for (auto it = begin; it != end; ++it) {
+					if (station_rects[it->second].station == rect.station) visit(it->second);
+				}
+			}
+		}
+	};
+	size_t next = 0;
+	auto enqueue_neighbours = [&] {
+		for (; next < station_order.size(); ++next) {
+			const auto &rect = station_rects[station_order[next]];
+			if (!rect.is_waypoint) visit_nearby_rects(rect, enqueue);
+		}
+	};
+	enqueue_neighbours();
+	for (size_t index = 0; index < station_rects.size(); ++index) {
+		enqueue(index);
+		enqueue_neighbours();
+	}
+
+	for (size_t index : station_order) {
+		const BlueprintStationRect &rect = station_rects[index];
+		if (buried_rects[index] != false) continue;
 		StationClassID station_class = rect.is_waypoint ? STAT_CLASS_WAYP : STAT_CLASS_DFLT;
 		uint16_t station_type = 0;
 		if (rect.spec.grfid != GrfID{}) {
@@ -2440,22 +3100,49 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 			station_class = spec->class_index;
 			station_type = spec->index;
 		}
-		if (buried_target(target_tile(rect.offset))) {
-			TileIndexDiffC last = {static_cast<int16_t>(rect.offset.x + rect.w - 1), static_cast<int16_t>(rect.offset.y + rect.h - 1)};
-			if (!tile_valid(last)) continue;
-			TileIndex tile = target_tile(rect.offset);
-			TileIndex end = target_tile(last);
-			StationID join = join_target(rect.station);
-			bool built = BlueprintDoCommand<Commands::BuriedFacility>(state, flags, tile, end, data.underground_level,
-					rect.axis, station_class, station_type, rect.railtype, join, true);
-			if (!built && join != NEW_STATION) {
-				built = BlueprintDoCommand<Commands::BuriedFacility>(state, flags, tile, end, data.underground_level,
-						rect.axis, station_class, station_type, rect.railtype, NEW_STATION, true);
+		std::vector<StationID> targets;
+		if (!rect.is_waypoint) {
+			if (_settings_game.station.distant_join_stations) {
+				targets.push_back(join_target(rect.station));
+			} else {
+				/* A discontinuous copy can produce several stations. Keep joining each
+				 * local run to its own built neighbour, starting with any overlap. */
+				if (rail_station_ids[index] != NEW_STATION) targets.push_back(rail_station_ids[index]);
+				if (deck_groups.contains(rect.station)) {
+					const StationID deck = join_target(rect.station);
+					if (deck != NEW_STATION) include(targets, deck);
+				}
+				visit_nearby_rects(rect, [&](size_t nearby) {
+					if (rail_station_ids[nearby] != NEW_STATION) include(targets, rail_station_ids[nearby]);
+				});
 			}
-			if (built) register_new_station(rect.station, rect.offset);
-			continue;
+			include(targets, NEW_STATION);
 		}
-		if (rect.is_waypoint) {
+		auto register_rail_station = [&] {
+			if (!flags.Test(DoCommandFlag::Execute)) return;
+			rail_station_ids[index] = GetStationIndex(target_tile(rect.offset));
+			register_new_station(rect.station, rect.offset);
+		};
+		if (rect.diagonal_track != INVALID_TRACK) {
+			TileIndex tile = target_tile(rect.offset);
+			if (GetTileRailTypeByTrack(tile, rect.diagonal_track) != rect.railtype) continue;
+			/* On an occupied tile use the normal local extension command. This
+			 * also works when distant station joining is disabled. */
+			if (IsDiagonalRailStationTile(tile)) {
+				const StationID existing = GetStationIndex(tile);
+				if (std::ranges::find(targets, existing) == targets.end() &&
+						!(_settings_game.station.distant_join_stations && targets.front() == NEW_STATION)) continue;
+				if (BlueprintDoCommand<Commands::BuildDiagonalRailStation>(state, flags, tile, tile, rect.diagonal_track, NEW_STATION, false)) {
+					register_rail_station();
+				}
+			} else {
+				for (StationID join : targets) {
+					if (!BlueprintDoCommand<Commands::BuildDiagonalRailStation>(state, flags, tile, tile, rect.diagonal_track, join, true)) continue;
+					register_rail_station();
+					break;
+				}
+			}
+		} else if (rect.is_waypoint) {
 			/* Waypoints can only be placed on existing straight tracks; lay those first. */
 			Track track = AxisToTrack(rect.axis);
 			for (uint dy = 0; dy < rect.h; dy++) {
@@ -2488,21 +3175,17 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 		} else {
 			uint8_t numtracks = static_cast<uint8_t>(rect.axis == Axis::X ? rect.h : rect.w);
 			uint8_t plat_len = static_cast<uint8_t>(rect.axis == Axis::X ? rect.w : rect.h);
-			StationID join = join_target(rect.station);
-
-			bool built = BlueprintDoCommand<CMD_BUILD_RAIL_STATION>(state, flags, target_tile(rect.offset), rect.railtype, rect.axis, numtracks, plat_len,
-					station_class, station_type, join, true);
-			if (!built && join != NEW_STATION) {
-				/* Joining may be impossible (e.g. distant join disabled); build separately. */
-				built = BlueprintDoCommand<CMD_BUILD_RAIL_STATION>(state, flags, target_tile(rect.offset), rect.railtype, rect.axis, numtracks, plat_len,
-						station_class, station_type, NEW_STATION, true);
+			for (StationID join : targets) {
+				if (!BlueprintDoCommand<CMD_BUILD_RAIL_STATION>(state, flags, target_tile(rect.offset), rect.railtype, rect.axis, numtracks, plat_len,
+						station_class, station_type, join, true)) continue;
+				register_rail_station();
+				break;
 			}
-			if (built) register_new_station(rect.station, rect.offset);
 		}
 	}
 
 	for (const BlueprintRoadStop &stop : bp.road_stops) {
-		if (!tile_valid(stop.offset)) continue;
+		if (!tile_valid(stop.offset) || buried_target(target_tile(stop.offset))) continue;
 		RoadStopClassID stop_class = stop.type == StationType::RoadWaypoint ? ROADSTOP_CLASS_WAYP : ROADSTOP_CLASS_DFLT;
 		uint16_t stop_type_index = 0;
 		if (stop.spec.grfid != GrfID{}) {
@@ -2533,11 +3216,11 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 		} else {
 			if (!IsValidDiagDirection(ddir)) continue;
 			RoadStopType stop_type = stop.type == StationType::Truck ? RoadStopType::Truck : RoadStopType::Bus;
-
-			built = BlueprintDoCommand<CMD_BUILD_ROAD_STOP>(state, flags, target_tile(stop.offset), 1, 1, stop_type, stop.drive_through,
+			const TileIndex stop_tile = target_tile(stop.offset);
+			built = BlueprintDoCommand<CMD_BUILD_ROAD_STOP>(state, flags, stop_tile, 1, 1, stop_type, stop.drive_through,
 					ddir, rt, stop_class, stop_type_index, join, true);
 			if (!built && join != NEW_STATION) {
-				built = BlueprintDoCommand<CMD_BUILD_ROAD_STOP>(state, flags, target_tile(stop.offset), 1, 1, stop_type, stop.drive_through,
+				built = BlueprintDoCommand<CMD_BUILD_ROAD_STOP>(state, flags, stop_tile, 1, 1, stop_type, stop.drive_through,
 						ddir, rt, stop_class, stop_type_index, NEW_STATION, true);
 			}
 			/* Drive-through stops carrying both road and tram: add the second type. */
@@ -2676,22 +3359,6 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 		BlueprintDoCommand<Commands::BuildObject>(state, flags, target_tile(v.offset), static_cast<ObjectType>(spec->Index()), v.view);
 	}
 
-	/* Apply snapshots only after all copied stations/waypoints have their new IDs.
-	 * All peers use this payload, never the initiating client's clipboard state. */
-	if (flags.Test(DoCommandFlag::Execute)) for (const BlueprintSignal *signal : built_signals) {
-		if (signal->restriction_items.empty()) continue;
-		auto items = DecodeBlueprintRestriction(*signal);
-		for (const auto &ref : signal->restriction_tiles) items[ref.item] = TraceRestrictProgramItem{tile_valid(ref.offset) ? target_tile(ref.offset).base() : INVALID_TILE.base()};
-		for (auto iter : TraceRestrictInstructionIterateWrapper(items)) {
-			auto item = iter.InstructionRef();
-			if ((item.GetType() == TRIT_COND_CURRENT_ORDER || item.GetType() == TRIT_COND_NEXT_ORDER || item.GetType() == TRIT_COND_LAST_STATION) &&
-					(item.GetAuxField() == TROCAF_STATION || item.GetAuxField() == TROCAF_WAYPOINT)) {
-				auto found = new_station_ids.find(StationID{item.GetValue()});
-				if (found != new_station_ids.end()) item.SetValue(found->second.base());
-			}
-		}
-		ApplyTraceRestrictProgramSnapshot(flags, target_tile(signal->offset), signal->track, items, signal->restriction_labels);
-	}
 	if (!state.any_success) return CMD_ERROR;
 	return state.total;
 }
@@ -2777,9 +3444,7 @@ CommandCost CmdUndoBlueprintPaste(DoCommandFlags flags, TileIndex origin, const 
 	auto target_tile = [&](TileIndexDiffC offset) {
 		return TileAddXY(origin, offset.x, offset.y);
 	};
-	auto buried_target = [&](TileIndex tile) {
-		return data.underground_level != INT16_MIN && GetTileMaxZ(tile) > data.underground_level;
-	};
+	auto buried_target = [&](TileIndex tile) { return IsBlueprintBuriedTarget(tile, data.underground_level); };
 
 	/* Portals come before the objects/rails that carry them. */
 	for (const BlueprintPortalUndo &portal : data.portals) {
@@ -2853,12 +3518,21 @@ CommandCost CmdUndoBlueprintPaste(DoCommandFlags flags, TileIndex origin, const 
 	for (const BlueprintRoadStop &stop : bp.road_stops) {
 		if (!tile_valid(stop.offset)) continue;
 		TileIndex tile = target_tile(stop.offset);
-		if (!IsTileOwner(tile, _current_company)) continue;
 
 		if (stop.type == StationType::RoadWaypoint) {
+			if (!IsTileOwner(tile, _current_company)) continue;
 			if (!IsRoadWaypointTile(tile)) continue;
 			BlueprintDoCommand<CMD_REMOVE_FROM_ROAD_WAYPOINT>(state, flags, tile, tile);
+		} else if (buried_target(tile)) {
+			const auto road = FindBlueprintBuriedRoad(data.underground_level, tile);
+			if (road == _buried_roads.end() || road->second.owner != _current_company.base() || !BuriedRoadStopMatches(road->second, stop) ||
+					(stop.station != StationID::Invalid() && stop.station.base() != road->second.facility)) continue;
+			const uint8_t kind = road->second.stop_kind;
+			const DiagDirection dir = kind == 2 ? road->second.bay_dir : AxisToDiagDir(stop.axis);
+			BlueprintDoCommand<Commands::BuriedRoadStation>(state, flags, tile, tile, data.underground_level,
+					kind, road->second.roadtype, road->second.stop_type, to_underlying(dir), true, ROADSTOP_CLASS_DFLT, 0, StationID::Invalid());
 		} else {
+			if (!IsTileOwner(tile, _current_company)) continue;
 			if (!IsAnyRoadStopTile(tile)) continue;
 			RoadStopType stop_type = stop.type == StationType::Truck ? RoadStopType::Truck : RoadStopType::Bus;
 			/* The road under the stop is left alone; whatever of it the paste laid
@@ -2874,19 +3548,38 @@ CommandCost CmdUndoBlueprintPaste(DoCommandFlags flags, TileIndex origin, const 
 		TileIndexDiffC last = {static_cast<int16_t>(rect.offset.x + rect.w - 1), static_cast<int16_t>(rect.offset.y + rect.h - 1)};
 		if (!tile_valid(last)) continue;
 
-		TileIndex start = target_tile(rect.offset);
-		TileIndex end = target_tile(last);
+		const auto buried = IsBlueprintBuriedStationRect(origin, data.underground_level, rect);
+		if (!buried) continue;
+		const TileIndex start = target_tile(rect.offset);
+		const TileIndex end = target_tile(last);
+		if (*buried) {
+			/* The command can select multiple stations. Only pass a rectangle
+			 * where every member still matches the undo record. */
+			bool matches = true;
+			for (TileIndex tile : TileArea(start, end)) {
+				const auto it = _buried_tracks.find({data.underground_level, tile});
+				if (it != _buried_tracks.end() && it->second.owner == _current_company.base() &&
+						BuriedRailStationMatches(it->second, rect.is_waypoint, rect.axis, rect.diagonal_track, rect.station)) continue;
+				matches = false;
+				break;
+			}
+			if (matches) BlueprintDoCommand<Commands::RemoveBuriedFacility>(state, flags, start, data.underground_level,
+					rect.is_waypoint, end, true, rect.diagonal_track);
+			continue;
+		}
 		if (!IsTileOwner(start, _current_company)) continue;
 
 		/* Keep the rail: these commands would otherwise clear the tile outright,
 		 * taking with it any track that was already there when the paste built
 		 * over it. What track the paste laid itself was recorded separately and
 		 * comes out with the rail below, which leaves bare ground either way. */
-		if (rect.is_waypoint) {
+		if (rect.diagonal_track != INVALID_TRACK) {
+			BlueprintDoCommand<Commands::RemoveDiagonalRailStation>(state, flags, start, start, rect.diagonal_track, true);
+		} else if (rect.is_waypoint) {
 			if (!IsRailWaypointTile(start)) continue;
 			BlueprintDoCommand<CMD_REMOVE_FROM_RAIL_WAYPOINT>(state, flags, start, end, true);
 		} else {
-			if (!IsRailStationTile(start)) continue;
+			if (!IsRailStationTile(start) || IsDiagonalRailStationTile(start)) continue;
 			BlueprintDoCommand<CMD_REMOVE_FROM_RAIL_STATION>(state, flags, start, end, true);
 		}
 	}
@@ -2894,20 +3587,58 @@ CommandCost CmdUndoBlueprintPaste(DoCommandFlags flags, TileIndex origin, const 
 	for (const BlueprintRoadDepot &depot : bp.road_depots) {
 		if (!tile_valid(depot.offset)) continue;
 		TileIndex tile = target_tile(depot.offset);
+		if (buried_target(tile)) {
+			const auto it = _buried_roads.find({data.underground_level, tile});
+			if (it == _buried_roads.end() || it->second.depot == UINT16_MAX || it->second.owner != _current_company.base()) continue;
+			/* Newly laid road is recorded separately as road bits. */
+			BlueprintDoCommand<Commands::RemoveBuriedRoadDepot>(state, flags, tile, data.underground_level, true);
+			continue;
+		}
 		if (!IsRoadDepotTile(tile) || !IsTileOwner(tile, _current_company)) continue;
 		BlueprintDoCommand<CMD_LANDSCAPE_CLEAR>(state, flags, tile);
 	}
 
 	for (const BlueprintRoad &road : bp.roads) {
 		if (!tile_valid(road.offset)) continue;
-		UndoRemoveRoadBits(state, flags, target_tile(road.offset), road.bits, road.roadtype);
+		TileIndex tile = target_tile(road.offset);
+		if (buried_target(tile) && !RoadTypeIsTram(road.roadtype)) {
+			const auto it = FindBlueprintBuriedRoad(data.underground_level, tile);
+			if (it == _buried_roads.end() || it->second.roadtype != static_cast<uint8_t>(road.roadtype) || it->second.owner != _current_company.base()) continue;
+			const auto current_bits = static_cast<RoadBits>(it->second.bits);
+			const auto current_one_way = it->second.one_way;
+			const RoadBits remove = road.bits & current_bits;
+			const RoadBits remaining = current_bits & ~remove;
+			if (remove.Any() && !BlueprintDoCommand<Commands::BuriedRoad>(state, flags, tile, tile,
+					static_cast<uint8_t>(road.roadtype), remove.base(), data.underground_level, true, DRD_NONE)) continue;
+			/* A later change to the direction is not ours to undo. And removal has
+			 * already cleared one-way restrictions when the road is no longer straight. */
+			if (road.previous_one_way && current_one_way == road.one_way && IsStraightRoad(remaining)) {
+				const auto toggle = current_one_way ^ *road.previous_one_way;
+				if (toggle.Any()) BlueprintDoCommand<Commands::BuriedRoad>(state, flags, tile, tile,
+						static_cast<uint8_t>(road.roadtype), remaining.base(), data.underground_level, false, toggle);
+			}
+		} else {
+			UndoRemoveRoadBits(state, flags, tile, road.bits, road.roadtype);
+		}
+	}
+
+	/* A bridge with a deck facility cannot be cleared by normal gameplay.
+	 * Remove only the recorded facilities, before clearing any recorded span. */
+	for (const BlueprintBridgeStation &st : bp.bridge_stations) {
+		if (!BlueprintDeckStationMatches(origin, st, _current_company)) continue;
+		const TileIndex tile = target_tile(st.offset);
+		if (st.type == StationType::Rail) {
+			BlueprintDoCommand<Commands::BridgePlatform>(state, flags, tile, 1, true, StationID::Invalid(), false, STAT_CLASS_DFLT, 0, 1);
+		} else {
+			const auto type = st.type == StationType::Truck ? RoadStopType::Truck : RoadStopType::Bus;
+			BlueprintDoCommand<Commands::BridgeRoadStop>(state, flags, tile, 1, true, type, StationID::Invalid(), false, ROADSTOP_CLASS_DFLT, 0);
+		}
 	}
 
 	for (const BlueprintTunnelBridge &tb : bp.tunnel_bridges) {
-		if (!tile_valid(tb.offset)) continue;
-		TileIndex tile = target_tile(tb.offset);
-		if (!IsTileType(tile, TileType::TunnelBridge) || !IsTileOwner(tile, _current_company)) continue;
-		if (IsBridge(tile) != tb.is_bridge) continue;
+		if (!tile_valid(tb.offset) || !tile_valid(tb.other_end)) continue;
+		const TileIndex tile = target_tile(tb.offset);
+		if (!BlueprintSpanMatches(tile, target_tile(tb.other_end), tb.is_bridge, tb.transport, _current_company)) continue;
 		/* Clearing either end takes the whole span with it. */
 		BlueprintDoCommand<CMD_LANDSCAPE_CLEAR>(state, flags, tile);
 	}
@@ -2915,6 +3646,13 @@ CommandCost CmdUndoBlueprintPaste(DoCommandFlags flags, TileIndex origin, const 
 	for (const BlueprintRailDepot &depot : bp.rail_depots) {
 		if (!tile_valid(depot.offset)) continue;
 		TileIndex tile = target_tile(depot.offset);
+		if (buried_target(tile)) {
+			const auto it = _buried_tracks.find({data.underground_level, tile});
+			if (it == _buried_tracks.end() || it->second.depot == UINT16_MAX || it->second.owner != _current_company.base()) continue;
+			/* Newly laid track is recorded separately as a rail track. */
+			BlueprintDoCommand<Commands::RemoveBuriedRailDepot>(state, flags, tile, data.underground_level, true);
+			continue;
+		}
 		if (!IsRailDepotTile(tile) || !IsTileOwner(tile, _current_company)) continue;
 		BlueprintDoCommand<CMD_LANDSCAPE_CLEAR>(state, flags, tile);
 	}
@@ -2923,8 +3661,15 @@ CommandCost CmdUndoBlueprintPaste(DoCommandFlags flags, TileIndex origin, const 
 	for (const BlueprintSignal &sig : bp.signals) {
 		if (!tile_valid(sig.offset)) continue;
 		TileIndex tile = target_tile(sig.offset);
-		if (!IsTileType(tile, TileType::Railway) || !IsTileOwner(tile, _current_company)) continue;
-		if (!HasSignalOnTrack(tile, sig.track)) continue;
+		if (buried_target(tile)) {
+			auto it = FindBuriedTile(data.underground_level, tile);
+			if (it == _buried_tracks.end() || it->second.owner != _current_company.base()) continue;
+			if ((it->second.signals & TrackToTrackdirBits(sig.track)) == TRACKDIR_BIT_NONE) continue;
+			BlueprintDoCommand<Commands::BuriedSignal>(state, flags, tile, tile, data.underground_level, sig.track,
+					to_underlying(sig.type), to_underlying(sig.variant), 1, true, 0, false, SignalDragFlags{});
+			continue;
+		}
+		if (!HasSignalOnTrack(tile, sig.track) || !IsTileOwner(tile, _current_company)) continue;
 		BlueprintDoCommand<CMD_REMOVE_SINGLE_SIGNAL>(state, flags, tile, sig.track, RemoveSignalFlags{});
 	}
 
@@ -2937,8 +3682,10 @@ CommandCost CmdUndoBlueprintPaste(DoCommandFlags flags, TileIndex origin, const 
 			if (!HasBit(it->second.bits, rt.track)) continue;
 			BlueprintDoCommand<Commands::BuriedTrack>(state, flags, tile, tile, rt.railtype, rt.track, data.underground_level, true);
 		} else {
-			if (!IsPlainRailTile(tile) || !IsTileOwner(tile, _current_company)) continue;
-			if (!HasTrack(tile, rt.track)) continue;
+			if (IsDiagonalRailStationTile(tile)) {
+				if (!HasBit(GetRailStationTrackBits(tile), rt.track) || HasBit(GetRailStationPlatformBits(tile), rt.track)) continue;
+			} else if (!IsPlainRailTile(tile) || !HasTrack(tile, rt.track)) continue;
+			if (!IsTileOwner(tile, _current_company)) continue;
 			BlueprintDoCommand<CMD_REMOVE_SINGLE_RAIL>(state, flags, tile, rt.track);
 		}
 	}

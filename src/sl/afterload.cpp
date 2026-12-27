@@ -9,9 +9,13 @@
 
 #include "../stdafx.h"
 #include "../pbs_air.h"
+#include "../cargopacket.h"
+#include "../order_base.h"
+#include "../passenger_journey.h"
 #include "../void_map.h"
 #include "../signs_base.h"
 #include "../depot_base.h"
+#include "../buried_rail_depot.h"
 #include "../external_city.h"
 #include "../tunnel_base.h"
 #include "../fios.h"
@@ -76,6 +80,7 @@
 #include "../tracerestrict.h"
 #include "../tunnel_map.h"
 #include "../underground_rail.h"
+#include "../underground_road.h"
 #include "../bridge_signal_map.h"
 #include "../water.h"
 #include "../settings_func.h"
@@ -101,6 +106,23 @@
 #include <algorithm>
 
 #include "../safeguards.h"
+
+/* Defined in roadveh_transport.cpp. Declared locally to avoid touching a
+ * public header. */
+void RVTransportRebuildWeightIndex();
+
+namespace {
+
+/** Rebuild the reverse carried-weight index from the loaded vehicle pool. It
+ * stays resident afterwards and is maintained by the transport code itself. */
+struct RoRoLoadIndexScope {
+	RoRoLoadIndexScope() { RVTransportRebuildWeightIndex(); }
+
+	RoRoLoadIndexScope(const RoRoLoadIndexScope &) = delete;
+	RoRoLoadIndexScope &operator=(const RoRoLoadIndexScope &) = delete;
+};
+
+}
 
 extern bool IndividualRoadVehicleController(RoadVehicle *v, const RoadVehicle *prev);
 
@@ -319,8 +341,13 @@ static void InitializeWindowsAndCaches()
 			it->tile = t->xy;
 		}
 	}
-	for (RoadVehicle *rv : RoadVehicle::IterateFrontOnly()) {
-		rv->CargoChanged();
+	{
+		/* This loop also calls GroundVehicle::CargoChanged(), which asks for
+		 * carried RoRo weight. Keep the reverse index alive here as well. */
+		RoRoLoadIndexScope roro_index;
+		for (RoadVehicle *rv : RoadVehicle::IterateFrontOnly()) {
+			rv->CargoChanged();
+		}
 	}
 
 	/* RoRo: make sure no road vehicle is left carried by a carrier which is not there any more. */
@@ -679,6 +706,83 @@ void IterateVehicleAndOrderListOrders(F func)
 	for (Vehicle *v : Vehicle::IterateFrontOnly()) {
 		func(&(v->current_order));
 	}
+}
+
+/**
+ * Before underground_rail 23, DEPT held the order destination, but BTRK
+ * pointed at a one-tile waypoint and encoded the door as (direction << 1) | 1.
+ * Resolve the entire set before retiring any of these waypoint proxies.
+ */
+bool MigrateLegacyBuriedRailDepots()
+{
+	struct Workshop {
+		BuriedTrack *rail;
+		DepotID id;
+		DiagDirection facing;
+	};
+	std::map<uint16_t, Workshop> workshops;
+	for (const Depot *d : Depot::Iterate()) {
+		if (!d->IsBuried() || FindBuriedRoadDepot(d->xy, d->buried_level) == d) continue;
+		const auto it = _buried_tracks.find({d->buried_level, d->xy});
+		if (it == _buried_tracks.end() || d->is_external_connection) return false;
+		auto &rail = it->second;
+		if (rail.IsDepot()) continue; // Already linked. Native validation still runs afterwards.
+		if (rail.facility == UINT16_MAX || !HasBit(rail.style, 0) || (rail.style >> 1) >= to_underlying(DiagDirection::End)) return false;
+		const auto facing = static_cast<DiagDirection>(rail.style >> 1);
+		const auto *wp = Waypoint::GetIfValid(StationID{rail.facility});
+		if (wp == nullptr || wp->xy != d->xy || wp->buried_level != d->buried_level || wp->owner.base() != rail.owner ||
+				!wp->IsSingleTile() || wp->train_station.tile != d->xy || HasBit(wp->waypoint_flags, WPF_ROAD) ||
+				wp->bridge_ramp != INVALID_TILE || rail.portal_mouth || rail.uphill != DiagDirection::Invalid ||
+				rail.signals != 0 || rail.platform_bits != 0 || rail.bits != TrackToTrackBits(DiagDirToDiagTrack(facing))) return false;
+		if (!workshops.emplace(rail.facility, Workshop{&rail, d->index, facing}).second) return false;
+	}
+	if (workshops.empty()) return true;
+
+	/* Never remove a shared facility or let the waypoint destructor invalidate
+	 * a player's orders or signal program. Depot orders already use DepotID. */
+	for (const auto &[key, rail] : _buried_tracks) {
+		const auto it = workshops.find(rail.facility);
+		if (it != workshops.end() && it->second.rail != &rail) return false;
+	}
+	/* Older service orders used a stopping waypoint instead of the DepotID.
+	 * Through, reverse and label references have no equivalent depot action. */
+	std::vector<std::pair<Order *, DepotID>> visits;
+	bool ambiguous = false;
+	IterateVehicleAndOrderListOrders([&](Order *order) {
+		if (!order->IsType(OT_GOTO_WAYPOINT) && !(order->IsType(OT_LABEL) && IsDestinationOrderLabelSubType(order->GetLabelSubType()))) return;
+		const auto it = workshops.find(order->GetDestination().base());
+		if (it == workshops.end()) return;
+		if (!order->IsType(OT_GOTO_WAYPOINT) || order->GetWaypointFlags() != OrderWaypointFlags{OrderWaypointFlag::Stop}) {
+			ambiguous = true;
+			return;
+		}
+		visits.emplace_back(order, it->second.id);
+	});
+	if (ambiguous) return false;
+	for (const TraceRestrictProgram *program : TraceRestrictProgram::Iterate()) {
+		for (auto iter : program->IterateInstructions()) {
+			const auto item = iter.Instruction();
+			if ((item.GetType() == TRIT_COND_CURRENT_ORDER || item.GetType() == TRIT_COND_NEXT_ORDER || item.GetType() == TRIT_COND_LAST_STATION) &&
+					item.GetAuxField() == TROCAF_WAYPOINT && workshops.contains(item.GetValue())) return false;
+		}
+	}
+	for (auto [order, depot] : visits) {
+		/* Bit 3 is the waypoint wait flag but a depot action bit. Move it to
+		 * the depot's extended flags without replacing the timetable. */
+		const bool timed = order->IsWaitTimetabled();
+		order->MakeGoToDepot(depot, {OrderDepotTypeFlag::PartOfOrders}, order->GetNonStopType());
+		order->SetDepotExtraFlags({});
+		order->SetWaitTimetabled(timed);
+	}
+	for (const auto &[id, workshop] : workshops) {
+		auto &rail = *workshop.rail;
+		rail.facility = UINT16_MAX;
+		rail.style = 0;
+		rail.depot = workshop.id.base();
+		rail.depot_facing = workshop.facing;
+		delete Waypoint::Get(StationID{id});
+	}
+	return true;
 }
 
 /**
@@ -1272,6 +1376,13 @@ bool AfterLoadGame()
 	if (IsSavegameVersionBefore(SLV_166))  _settings_game.economy.infrastructure_maintenance = false;
 	if (SlXvIsFeatureMissing(XSLFI_PASSENGER_DESTINATIONS, 14)) {
 		_settings_game.linkgraph.MigratePassengerTicketing();
+	}
+	/* Older saves used a fixed 16 ticks/tile linear speed formula without distance decay. */
+	if (SlXvIsFeatureMissing(XSLFI_PASSENGER_DESTINATIONS, 19)) {
+		_settings_game.linkgraph.fare_reference_ticks = 16;
+		_settings_game.linkgraph.fare_speed_mode = PassengerFareSpeedMode::Linear;
+		_settings_game.linkgraph.fare_decay_distance = 0;
+		_settings_game.linkgraph.fare_decay_rate = 0;
 	}
 	if (IsSavegameVersionBefore(SLV_183) && SlXvIsFeatureMissing(XSLFI_CHILLPP)) {
 		_settings_game.linkgraph.distribution_pax = DistributionType::Manual;
@@ -2200,6 +2311,10 @@ bool AfterLoadGame()
 		c->avail_roadtypes = GetCompanyRoadTypes(c->index);
 	}
 
+	/* Convert before station bounds and company infrastructure are rebuilt. */
+	if (SlXvIsFeaturePresent(XSLFI_UNDERGROUND_RAIL, 7, 22) && !MigrateLegacyBuriedRailDepots()) {
+		SlErrorCorrupt("Invalid or ambiguous legacy buried rail depot");
+	}
 	AfterLoadStations();
 
 	/* Station blocked, wires and pylon flags need to be stored in the map. */
@@ -4503,6 +4618,12 @@ bool AfterLoadGame()
 		}
 	}
 
+	if (SlXvIsFeatureMissing(XSLFI_DIAGONAL_RAIL_STATIONS)) {
+		for (TileIndex t(0); t < map_size; ++t) {
+			if (IsRailStationTile(t)) SB(_m[t].m3, 0, 4, 0);
+		}
+	}
+
 	/* Update structures for multitile docks */
 	if (IsSavegameVersionBefore(SLV_MULTITILE_DOCKS)) {
 		for (TileIndex t(0); t < map_size; t++) {
@@ -5117,6 +5238,18 @@ bool AfterLoadGame()
 	AfterLoadLabelMaps();
 	AfterLoadCompanyStats();
 	AfterLoadStoryBook();
+	if (SlXvIsFeaturePresent(XSLFI_PASSENGER_DESTINATIONS, 1, 20)) {
+		for (Station *st : Station::Iterate()) {
+			for (GoodsEntry &ge : st->goods) {
+				if (ge.data != nullptr) ge.data->cargo.CompactPackets();
+			}
+		}
+	}
+	PassengerServices::ClearTickTimetable(false);
+	/* Rebuild the derived indices which the server resets for all peers in
+	 * CmdSyncJoinCaches(), so a freshly loaded client starts from the same state. */
+	CargoPacket::InvalidateWaitingTicketIndex();
+	IntialiseOrderDestinationRefcountMap();
 
 	InitializeRailGUI(); // Needs to be after AfterLoadCompanyStats
 	/* The first portal prototype did not save a depot role. Migrate only
@@ -5138,6 +5271,7 @@ bool AfterLoadGame()
 	if (SlXvIsFeaturePresent(XSLFI_EXTERNAL_CONNECTIONS, 3, 3)) MigrateExternalCityBoundaries();
 	for (Depot *portal : Depot::Iterate()) portal->external_city = ExternalCityID::Invalid();
 	if (!ValidateExternalBoundaries()) SlErrorCorrupt("Invalid external city boundary regions");
+	if (!ValidateBuriedRailDepots() || !ValidateBuriedRoadDepots()) SlErrorCorrupt("Invalid buried depot");
 	/* Older builds used the company-deletion sentinel for unowned cities.
 	 * Current snapshots already have authoritative OWNER_NONE ownership. */
 	if (SlXvIsFeaturePresent(XSLFI_EXTERNAL_CONNECTIONS, 1, 18)) {

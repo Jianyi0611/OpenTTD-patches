@@ -93,6 +93,8 @@ StringList _network_ban_list;                           ///< The banned clients.
 uint32_t _frame_counter_server;                         ///< The frame_counter of the server, if in network-mode
 uint32_t _frame_counter_max;                            ///< To where we may go with our clients
 uint32_t _frame_counter;                                ///< The current frame.
+double _network_server_speed = 1.0;                     ///< The current smoothed server speed factor.
+static double _server_speed_credit = 0.0;               ///< Fractional speed credit used to decide whether to run a frame while below full speed.
 uint32_t _last_sync_frame;                              ///< Used in the server to store the last time a sync packet was sent to clients.
 NetworkAddressList _broadcast_list;                     ///< List of broadcast addresses.
 uint32_t _sync_seed_1;                                  ///< Seed to compare during sync checks.
@@ -108,6 +110,7 @@ CompanyMask _network_company_passworded;                ///< Bitmask of the pass
 jgr::ring_buffer<NetworkSyncRecord> _network_sync_records;
 jgr::ring_buffer<uint> _network_sync_record_counts;
 bool _record_sync_records = false;
+uint32_t _network_sync_missed_checks = 0;
 
 /** The amount of clients connected */
 uint8_t _network_clients_connected = 0;
@@ -420,6 +423,25 @@ uint NetworkCalculateLag(const NetworkClientSocket *cs)
 	return lag;
 }
 
+/**
+ * Get the average frame-lag of all active clients above each client's round-trip floor.
+ * @return The average number of frames the active clients' simulations are behind, or 0
+ *         if there are none. Network round-trip delay (the floor) is excluded. Clients
+ *         that haven't ACKed for a day count as being behind, so they keep pulling the speed down.
+ */
+static double GetAverageExcessClientLag()
+{
+	double sum = 0.0;
+	uint count = 0;
+	for (NetworkClientSocket *cs : NetworkClientSocket::Iterate()) {
+		if (cs->status != NetworkClientSocket::ClientStatus::Active) continue;
+		const int excess = std::max(0, static_cast<int>(NetworkCalculateLag(cs)) - static_cast<int>(cs->lag_floor));
+		sum += excess;
+		count++;
+	}
+	return count > 0 ? sum / count : 0.0;
+}
+
 
 /**
  * There was a non-recoverable error, drop back to the main menu with a nice error.
@@ -716,6 +738,7 @@ static void InitializeNetworkPools(bool close_admins = true)
  */
 void NetworkClose(bool close_admins)
 {
+	NetworkDebugReset();
 	if (_network_server) {
 		if (close_admins) {
 			for (ServerNetworkAdminSocketHandler *as : ServerNetworkAdminSocketHandler::Iterate()) {
@@ -757,6 +780,7 @@ void NetworkClose(bool close_admins)
 	_network_sync_records.shrink_to_fit();
 	_network_sync_record_counts.clear();
 	_network_sync_record_counts.shrink_to_fit();
+	_network_sync_missed_checks = 0;
 }
 
 /**
@@ -769,6 +793,9 @@ static void NetworkInitialize(bool close_admins = true)
 
 	_sync_frame = 0;
 	_network_first_time = true;
+
+	_network_server_speed = 1.0;
+	_server_speed_credit = 0.0;
 
 	_network_reconnect = 0;
 
@@ -1067,11 +1094,14 @@ bool NetworkServerStart()
 	_frame_counter = 0;
 	_frame_counter_server = 0;
 	_frame_counter_max = 0;
+	_network_server_speed = 1.0;
+	_server_speed_credit = 0.0;
 	_last_sync_frame = 0;
 	_network_own_client_id = ClientID::Server;
 
 	_network_sync_records.clear();
 	_network_sync_record_counts.clear();
+	_network_sync_missed_checks = 0;
 	_record_sync_records = false;
 
 	_network_clients_connected = 0;
@@ -1452,44 +1482,89 @@ void NetworkGameLoop()
 			f.reset();
 		}
 #endif /* DEBUG_DUMP_COMMANDS */
-		if (_frame_counter >= _frame_counter_max) {
-			/* Only check for active clients just before we're going to send out
-			 * the commands so we don't send multiple pause/unpause commands when
-			 * the frame_freq is more than 1 tick. Same with distributing commands. */
-			CheckPauseOnJoin();
-			CheckMinActiveClients();
-			NetworkDistributeCommands();
+
+		/* Decide whether to run a frame this tick. When adaptive speed is enabled,
+		 * the server skips frames to match the speed of the active clients. */
+		double target_speed = 1.0;
+		if (_settings_client.network.adaptive_speed && !_pause_mode.Any()) {
+			bool has_active_client = false;
+			for (NetworkClientSocket *cs : NetworkClientSocket::Iterate()) {
+				if (cs->status == NetworkClientSocket::ClientStatus::Active) has_active_client = true;
+			}
+			if (has_active_client) {
+				/* A client can't run faster than the frames it is given, so its speed
+				 * can't be measured. Steer on its simulation backlog instead: the lag
+				 * above its round-trip floor (lag_floor), since the floor itself is
+				 * just network delay and does not shrink when the server slows down.
+				 * Slow down quickly while the clients are backed up, speed up slowly
+				 * once they aren't, so the speed doesn't swing back and forth. */
+				const double avg_excess_lag = GetAverageExcessClientLag();
+				target_speed = _network_server_speed;
+				if (avg_excess_lag >= 2) {
+					target_speed -= std::clamp(avg_excess_lag / DAY_TICKS, 0.01, 0.2);
+				} else {
+					/* Excess is at most 1, or in the narrow band below 2; speed up slowly
+					 * so the speed does not get stuck between the two thresholds. */
+					target_speed += 0.02;
+				}
+			}
+		}
+		const double min_speed = _settings_client.network.min_server_speed / 100.0;
+		const double max_speed = std::max(min_speed, _settings_client.network.max_server_speed / 100.0);
+		target_speed = std::clamp(target_speed, min_speed, max_speed);
+		_network_server_speed += 0.05 * (target_speed - _network_server_speed);
+		bool run_frame = true;
+		if (_network_server_speed < 0.999) {
+			_server_speed_credit += _network_server_speed;
+			if (_server_speed_credit < 1.0) {
+				run_frame = false;
+			} else {
+				_server_speed_credit -= 1.0;
+			}
+		} else {
+			_server_speed_credit = 0.0;
 		}
 
 		bool send_frame = false;
 
-		/* We first increase the _frame_counter */
-		_frame_counter++;
-		/* Update max-frame-counter */
-		if (_frame_counter > _frame_counter_max) {
-			_frame_counter_max = _frame_counter + _settings_client.network.frame_freq;
-			send_frame = true;
-		}
+		if (run_frame) {
+			if (_frame_counter >= _frame_counter_max) {
+				/* Only check for active clients just before we're going to send out
+				 * the commands so we don't send multiple pause/unpause commands when
+				 * the frame_freq is more than 1 tick. Same with distributing commands. */
+				CheckPauseOnJoin();
+				CheckMinActiveClients();
+				NetworkDistributeCommands();
+			}
 
-		const size_t total_sync_records = _network_sync_records.size();
-		_network_sync_records.push_back({ _frame_counter, _random.state[0], _state_checksum.state });
-		_record_sync_records = true;
+			/* We first increase the _frame_counter */
+			_frame_counter++;
+			/* Update max-frame-counter */
+			if (_frame_counter > _frame_counter_max) {
+				_frame_counter_max = _frame_counter + _settings_client.network.frame_freq;
+				send_frame = true;
+			}
 
-		NetworkExecuteLocalCommandQueue();
+			const size_t total_sync_records = _network_sync_records.size();
+			_network_sync_records.push_back({ _frame_counter, _random.state[0], _state_checksum.state });
+			_record_sync_records = true;
 
-		/* Then we make the frame */
-		StateGameLoop();
+			NetworkExecuteLocalCommandQueue();
 
-		_sync_seed_1 = _random.state[0];
-		_sync_state_checksum = _state_checksum.state;
+			/* Then we make the frame */
+			StateGameLoop();
 
-		_network_sync_records.push_back({ NSRE_FRAME_DONE, _random.state[0], _state_checksum.state });
-		_network_sync_record_counts.push_back((uint)(_network_sync_records.size() - total_sync_records));
-		_record_sync_records = false;
-		if (_network_sync_record_counts.size() >= 256) {
-			/* Remove records from start of queue */
-			_network_sync_records.erase(_network_sync_records.begin(), _network_sync_records.begin() + _network_sync_record_counts[0]);
-			_network_sync_record_counts.pop_front();
+			_sync_seed_1 = _random.state[0];
+			_sync_state_checksum = _state_checksum.state;
+
+			_network_sync_records.push_back({ NSRE_FRAME_DONE, _random.state[0], _state_checksum.state });
+			_network_sync_record_counts.push_back((uint)(_network_sync_records.size() - total_sync_records));
+			_record_sync_records = false;
+			if (_network_sync_record_counts.size() >= SYNC_SERVER_HISTORY_FRAMES) {
+				/* Remove records from start of queue */
+				_network_sync_records.erase(_network_sync_records.begin(), _network_sync_records.begin() + _network_sync_record_counts[0]);
+				_network_sync_record_counts.pop_front();
+			}
 		}
 
 		NetworkServer_Tick(send_frame);
@@ -1499,8 +1574,17 @@ void NetworkGameLoop()
 		/* Make sure we are at the frame were the server is (quick-frames) */
 		if (_frame_counter_server > _frame_counter) {
 			/* Run a number of frames; when things go bad, get out. */
+			const auto catch_up_start = std::chrono::steady_clock::now();
+			/* Catching up runs under game_state_mutex, which keeps the draw-thread
+			 * from drawing and this loop from reading packets. Cut the burst short
+			 * so both get a go before we continue: a tick when hardly behind, up to
+			 * a quarter of a second when far behind, so catching up stays quick. */
+			const uint lag_frames = _frame_counter_server - _frame_counter;
+			const int catch_up_ms = MILLISECONDS_PER_TICK + std::min<uint>(lag_frames, 30) * (250 - MILLISECONDS_PER_TICK) / 30;
+			const auto catch_up_budget = std::chrono::milliseconds(catch_up_ms);
 			while (_frame_counter_server > _frame_counter) {
 				if (!ClientNetworkGameSocketHandler::GameLoop()) return;
+				if (std::chrono::steady_clock::now() - catch_up_start >= catch_up_budget) break;
 			}
 		} else {
 			/* Else, keep on going till _frame_counter_max */
@@ -1565,6 +1649,16 @@ void NetworkShutDown()
 	_network_available = false;
 
 	NetworkCoreShutdown();
+}
+
+/** Domain separation prevents a debug proof being valid for another privilege. */
+std::string NetworkDebugPasswordKey(std::string_view password)
+{
+	static constexpr uint8_t domain[] = "PXP Debug Access v1";
+	std::string key(32, '\0');
+	crypto_blake2b_keyed(reinterpret_cast<uint8_t *>(key.data()), key.size(), domain, sizeof(domain) - 1,
+			reinterpret_cast<const uint8_t *>(password.data()), password.size());
+	return key;
 }
 
 void NetworkGameKeys::Initialise()

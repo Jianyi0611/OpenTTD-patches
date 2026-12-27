@@ -50,6 +50,10 @@
 #include "tracerestrict.h"
 #include "tracerestrict_cmd.h"
 #include "depot_base.h"
+#include "buried_rail_depot.h"
+#include "underground_road.h"
+#include "underground_rail.h"
+#include "waypoint_base.h"
 #include "external_city.h"
 #include "hotkeys.h"
 #include "schdispatch.h"
@@ -3133,6 +3137,23 @@ void ShowVehicleListWindow(CompanyID company, VehicleType vehicle_type, TileInde
 	ShowVehicleListWindowLocal(company, VehicleListType::Depot, vehicle_type, GetDepotDestinationIndex(depot_tile).base());
 }
 
+void ShowBuriedDepotVehicleList(const Depot &depot)
+{
+	if (!depot.IsBuried()) return;
+	const VehicleType vt = GetDepotVehicleType(depot);
+	if (vt == VehicleType::Invalid) return;
+	ShowVehicleListWindowLocal(GetDepotOwner(depot), VehicleListType::Depot, vt, depot.index.base());
+}
+
+void CloseBuriedDepotVehicleList(const Depot &depot)
+{
+	if (!depot.IsBuried()) return;
+	const VehicleType vt = GetDepotVehicleType(depot);
+	if (vt == VehicleType::Invalid) return;
+	const VehicleListIdentifier list(VehicleListType::Depot, vt, GetDepotOwner(depot), depot.index);
+	CloseAllWindowsById(GetWindowClassForVehicleType(vt), list.ToWindowNumber());
+}
+
 void DirtyVehicleListWindowForVehicle(const Vehicle *v)
 {
 	const VehicleType vt = v->type;
@@ -4939,24 +4960,25 @@ public:
 				break;
 			}
 
-			case WID_VV_LOCATION: // center main view
-				if (_ctrl_pressed) {
-					const Vehicle *shown = RVTransportGetFollowVehicle(v);
+			case WID_VV_LOCATION: { // center main view
+				const Vehicle *shown = RVTransportGetFollowVehicle(v);
+				const Vehicle *front = shown->GetMovingFront();
+				const Window *mainwindow = GetMainWindow();
+				if (!_ctrl_pressed && click_count > 1 && mainwindow->viewport->zoom < ZoomLevel::DrawMap) {
+					/* A carried road vehicle is followed at its carrier. */
+					mainwindow->viewport->follow_vehicle = v->index;
+				} else if (front->type == VehicleType::Train && front->IsInDepot()) {
+					const bool buried = Train::From(front)->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot);
+					LocateTrainDepot(front->tile, buried ? GetUndergroundDisplayLevel(front->z_pos) : INT16_MIN, _ctrl_pressed);
+				} else if (_ctrl_pressed) {
 					ShowExtraViewportWindow(TileVirtXY(shown->x_pos, shown->y_pos));
-					this->HandleButtonClick(widget);
 				} else {
-					const Window *mainwindow = GetMainWindow();
-					if (click_count > 1 && mainwindow->viewport->zoom < ZoomLevel::DrawMap) {
-						/* main window 'follows' vehicle (a carried road vehicle is followed at its carrier) */
-						mainwindow->viewport->follow_vehicle = v->index;
-					} else {
-						if (mainwindow->viewport->follow_vehicle == v->index) mainwindow->viewport->follow_vehicle = VehicleID::Invalid();
-						const Vehicle *moving_front = RVTransportGetFollowVehicle(v)->GetMovingFront();
-						ScrollMainWindowTo(moving_front->x_pos, moving_front->y_pos, moving_front->z_pos);
-					}
-					this->HandleButtonClick(widget);
+					if (mainwindow->viewport->follow_vehicle == v->index) mainwindow->viewport->follow_vehicle = VehicleID::Invalid();
+					ScrollMainWindowTo(front->x_pos, front->y_pos, front->z_pos);
 				}
+				this->HandleButtonClick(widget);
 				break;
+			}
 
 			case WID_VV_ROUTE_SETTINGS: {
 				DropDownList list;
@@ -5123,7 +5145,24 @@ public:
 	virtual void OnPlaceObject(Point pt, TileIndex tile) override
 	{
 		const Vehicle *v = Vehicle::Get(this->window_number);
-		if (IsDepotTile(tile) && GetDepotVehicleType(tile) == v->type && IsInfraTileUsageAllowed(v->type, v->owner, tile)) {
+		if (v->type == VehicleType::Train && _underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
+			const auto rail = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+			if (rail == _buried_tracks.end()) return;
+			const auto *depot = GetBuriedRailDepot(tile, rail->second.level);
+			if (depot == nullptr || !IsInfraUsageAllowed(v->type, v->owner, GetDepotOwner(*depot))) return;
+			Command<Commands::SendTrainToBuriedDepot>::Post(GetCmdSendToDepotMsg(v), depot->xy, depot->buried_level, depot->index, v->index, this->depot_select_ctrl_pressed);
+			ResetObjectToPlace();
+			this->UpdateButtons();
+		} else if (v->type == VehicleType::Road && _underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
+			const auto road = FindBuriedRoadTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+			if (road == _buried_roads.end()) return;
+			const auto *depot = FindBuriedRoadDepot(tile, road->second.level);
+			if (depot == nullptr || !IsInfraUsageAllowed(v->type, v->owner, GetDepotOwner(*depot))) return;
+			if (road->second.roadtype >= ROADTYPE_END || !RoadVehicle::From(v)->compatible_roadtypes.Test(static_cast<RoadType>(road->second.roadtype))) return;
+			Command<Commands::SendRoadVehicleToBuriedDepot>::Post(GetCmdSendToDepotMsg(v), depot->xy, depot->buried_level, depot->index, v->index, this->depot_select_ctrl_pressed);
+			ResetObjectToPlace();
+			this->UpdateButtons();
+		} else if (IsDepotTile(tile) && GetDepotVehicleType(tile) == v->type && IsInfraTileUsageAllowed(v->type, v->owner, tile)) {
 			if (v->type == VehicleType::Road && (GetPresentRoadTypes(tile) & RoadVehicle::From(v)->compatible_roadtypes).None()) return;
 			if (v->type == VehicleType::Train && !Train::From(v)->compatible_railtypes.Test(GetRailType(tile))) return;
 			Command<Commands::SendVehicleToDepot>::Post(GetCmdSendToDepotMsg(v), v->index, this->depot_select_ctrl_pressed ? DepotCommandFlags{DepotCommandFlag::Specific, DepotCommandFlag::Service} : DepotCommandFlags{DepotCommandFlag::Specific}, tile);
@@ -5369,6 +5408,25 @@ bool VehicleClicked(VehicleList::const_iterator begin, VehicleList::const_iterat
 bool VehicleClicked(const GUIVehicleGroup &vehgroup)
 {
 	return VehicleClicked(vehgroup.vehicles_begin, vehgroup.vehicles_end);
+}
+
+/** Centre a train or depot window on its actual layer. INT16_MIN denotes the surface. */
+void LocateTrainDepot(TileIndex tile, int level, bool extra_viewport)
+{
+	const bool buried = level != INT16_MIN;
+	const int z = buried ? level * int(TILE_HEIGHT) : -1;
+	if (extra_viewport) {
+		ShowExtraViewportWindow(tile, z);
+	} else {
+		Window *main = GetMainWindow();
+		/* A map zoom cannot display a cutaway. Preserve an existing close-up. */
+		if (buried && main->viewport->zoom >= ZoomLevel::DrawMap) {
+			while (main->viewport->zoom > ZoomLevel::Normal && DoZoomInOutWindow(ZOOM_IN, main)) {}
+		}
+		ScrollMainWindowTo(TileX(tile) * TILE_SIZE + TILE_SIZE / 2, TileY(tile) * TILE_SIZE + TILE_SIZE / 2, z);
+	}
+	/* Scrolling first cancels a previous follow and restores its slice. */
+	SetUndergroundRailView(buried, buried ? level : _rail_slice_level);
 }
 
 void StopGlobalFollowVehicle(const Vehicle *v)

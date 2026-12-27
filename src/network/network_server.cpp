@@ -10,9 +10,11 @@
 #include "../stdafx.h"
 #include "../strings_func.h"
 #include "../date_func.h"
+#include "../derived_state_digest.h"
 #include "core/network_game_info.h"
 #include "network_admin.h"
 #include "network_server.h"
+#include "network_debug_access.h"
 #include "network_udp.h"
 #include "network_base.h"
 #include "../console_func.h"
@@ -23,6 +25,7 @@
 #include "../sl/saveload_filter.h"
 #include "../sl/saveload_func.h"
 #include "../station_base.h"
+#include "../passenger_journey.h"
 #include "../genworld.h"
 #include "../company_func.h"
 #include "../company_gui.h"
@@ -49,7 +52,103 @@
 
 /* This file handles all the server-commands */
 
+/** ACKs between the probes for a lower round-trip floor; a client ACKs once per 10 frames it simulates. */
+static constexpr uint8_t LAG_FLOOR_PROBE_INTERVAL = 64;
+
+/** Give up waiting for the join cache-sync command after this many frames and take the snapshot anyway. */
+static constexpr uint32_t JOIN_CACHE_SYNC_TIMEOUT_FRAMES = 1000;
+
 DECLARE_INCREMENT_DECREMENT_OPERATORS(ClientID)
+
+static NetworkDebugAccess _debug_access;
+
+void NetworkDebugReset()
+{
+	_debug_access.Configure({});
+}
+
+void NetworkDebugConfigure(std::string_view password)
+{
+	for (auto *cs : NetworkClientSocket::Iterate()) {
+		if (_debug_access.Authorized(cs->client_id) && cs->status == NetworkClientSocket::ClientStatus::Active) {
+			cs->SendDebugAccess(password.empty() ? DebugAccessReply::Disabled : DebugAccessReply::Revoked);
+		}
+	}
+	_debug_access.Configure(password);
+	IConsolePrint(CC_INFO, password.empty() ? "Debug access disabled." : "Debug access enabled. Previous grants cleared.");
+}
+
+void NetworkDebugServerStatus(bool list)
+{
+	uint count = 0;
+	for (auto *cs : NetworkClientSocket::Iterate()) {
+		if (!_debug_access.Authorized(cs->client_id)) continue;
+		++count;
+		if (list) IConsolePrint(CC_INFO, "Debug client #{} (read-only)", cs->client_id);
+	}
+	IConsolePrint(CC_INFO, "Debug access {}. Authorized clients: {}", _debug_access.Enabled() ? "on" : "off", count);
+}
+
+bool NetworkDebugRevoke(ClientID id)
+{
+	auto *cs = NetworkClientSocket::GetByClientID(id);
+	if (cs == nullptr || cs->status != NetworkClientSocket::ClientStatus::Active) return false;
+	if (!_debug_access.Revoke(id)) return false;
+	cs->SendDebugAccess(DebugAccessReply::Revoked);
+	return true;
+}
+
+NetworkRecvStatus ServerNetworkGameSocketHandler::SendDebugAccess(DebugAccessReply result)
+{
+	auto packet = std::make_unique<Packet>(this, PacketGameType::ServerDebugAccess, TCP_MTU);
+	packet->Send_uint8(to_underlying(result));
+	if (result == DebugAccessReply::Granted || result == DebugAccessReply::Status) {
+		packet->Send_uint32(_frame_counter);
+		packet->Send_uint64(_state_ticks.base());
+	}
+	this->SendPacket(std::move(packet));
+	return NetworkRecvStatus::Okay;
+}
+
+NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientDebugAccess(Packet &p)
+{
+	/* Public key, nonce, authentication tag and encrypted sequence counter. No command payload. */
+	if (!this->receive_encryption_handler || !this->send_encryption_handler || p.RemainingBytesToTransfer() != 32 + 24 + 16 + 8) {
+		return this->SendError(NetworkErrorCode::NotExpected);
+	}
+	/* The first client sync can precede an ACK close enough for ReceiveClientAck.
+	 * Refuse early requests without processing a password or dropping the game. */
+	if (this->status == ClientStatus::PreActive) {
+		Debug(net, 3, "Debug access deferred while client #{} is catching up", this->client_id);
+		return this->SendDebugAccess(DebugAccessReply::Denied);
+	}
+	if (this->status != ClientStatus::Active) return this->SendError(NetworkErrorCode::NotExpected);
+	const auto reply = _debug_access.Authenticate(this->client_id, [&](const std::string &key) {
+		NetworkSharedSecrets secrets;
+		return this->ParseKeyPasswordPacket(p, secrets, key, nullptr, 0);
+	});
+	return this->SendDebugAccess(reply);
+}
+
+NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientDebugControl(Packet &p)
+{
+	if ((this->status != ClientStatus::Active && this->status != ClientStatus::PreActive) ||
+			!this->receive_encryption_handler || !this->send_encryption_handler || p.RemainingBytesToTransfer() != 1) {
+		return this->SendError(NetworkErrorCode::NotExpected);
+	}
+	switch (static_cast<DebugAccessControl>(p.Recv_uint8())) {
+		case DebugAccessControl::Logout:
+			_debug_access.Logout(this->client_id);
+			return this->SendDebugAccess(DebugAccessReply::LoggedOut);
+		case DebugAccessControl::Status:
+			if (this->status == ClientStatus::Active && _debug_access.Authorized(this->client_id)) {
+				return this->SendDebugAccess(DebugAccessReply::Status);
+			}
+			return this->SendDebugAccess(DebugAccessReply::Denied);
+		default: return this->SendError(NetworkErrorCode::NotExpected);
+	}
+}
+
 /** The identifier counter for new clients (is never decreased) */
 static ClientID _network_client_id = ClientID::First;
 
@@ -302,6 +401,7 @@ std::unique_ptr<Packet> ServerNetworkGameSocketHandler::ReceivePacket()
 
 NetworkRecvStatus ServerNetworkGameSocketHandler::CloseConnection(NetworkRecvStatus status)
 {
+	_debug_access.Disconnect(this->client_id);
 	assert(status != NetworkRecvStatus::Okay);
 	/*
 	 * Sending a message just before leaving the game calls cs->SendPackets.
@@ -550,6 +650,8 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::SendAuthRequest()
 
 	/* Reset 'lag' counters */
 	this->last_frame = this->last_frame_server = _frame_counter;
+	this->lag_floor = 0;
+	this->lag_floor_valid = false;
 
 	if (this->authentication_handler == nullptr) {
 		this->authentication_handler = NetworkAuthenticationServerHandler::Create(&_password_provider, &_authorized_key_handler);
@@ -592,6 +694,8 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::SendNeedCompanyPassword()
 
 	/* Reset 'lag' counters */
 	this->last_frame = this->last_frame_server = _frame_counter;
+	this->lag_floor = 0;
+	this->lag_floor_valid = false;
 
 	auto p = std::make_unique<Packet>(this, PacketGameType::ServerNeedCompanyPassword, TCP_MTU);
 	p->Send_uint32(_settings_game.game_creation.generation_seed);
@@ -613,6 +717,8 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::SendWelcome()
 
 	/* Reset 'lag' counters */
 	this->last_frame = this->last_frame_server = _frame_counter;
+	this->lag_floor = 0;
+	this->lag_floor_valid = false;
 
 	_network_game_info.clients_on++;
 
@@ -700,6 +806,47 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::SendMap()
 	}
 
 	if (this->status == ClientStatus::Authorized) {
+		if (!this->join_cache_sync_enqueued) {
+			/* A joining client rebuilds every cache that is not saved in AfterLoadGame, while the
+			 * server and already-connected clients maintain them incrementally. Post a command that
+			 * rebuilds them on every peer at the same simulation frame before taking the snapshot,
+			 * exactly like CheckPauseOnJoin() posts Commands::Pause. The command is distributed in
+			 * the frame where _frame_counter >= _frame_counter_max and executes when _frame_counter
+			 * reaches _frame_counter_max + 1; send the map only after that frame has run. */
+			Command<Commands::SyncJoinCaches>::Post();
+			this->join_cache_sync_enqueued = true;
+			this->join_cache_sync_pending = true;
+			this->join_cache_sync_start_frame = _frame_counter;
+			this->join_cache_sync_target_frame = _frame_counter_max + 1;
+
+			/* Do not let the Authorized-state start-up timeout count the wait as a stall. */
+			this->last_frame = _frame_counter;
+			this->last_frame_server = _frame_counter;
+			return NetworkRecvStatus::Okay;
+		}
+
+		if (this->join_cache_sync_pending) {
+			if (_frame_counter >= this->join_cache_sync_target_frame) {
+				this->join_cache_sync_pending = false;
+			} else if (_frame_counter - this->join_cache_sync_start_frame > JOIN_CACHE_SYNC_TIMEOUT_FRAMES) {
+				Debug(net, 0, "[{}] Client #{}: cache sync command did not execute within {} frames, aborting join",
+						ServerNetworkGameSocketHandler::GetName(), this->client_id, JOIN_CACHE_SYNC_TIMEOUT_FRAMES);
+				return this->SendError(NetworkErrorCode::TimeoutJoin);
+			} else {
+				this->last_frame = _frame_counter;
+				this->last_frame_server = _frame_counter;
+				return NetworkRecvStatus::Okay;
+			}
+		}
+
+		/* A deferred client can become ready while another client is already taking its snapshot. */
+		for (NetworkClientSocket *new_cs : NetworkClientSocket::Iterate()) {
+			if (new_cs != this && new_cs->status == ClientStatus::Map) {
+				this->status = ClientStatus::MapWait;
+				return this->SendWait();
+			}
+		}
+
 		WaitTillSaved();
 		this->savegame = std::make_shared<PacketWriter>(this);
 
@@ -713,10 +860,23 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::SendMap()
 		this->map_download_start_frame = _frame_counter;
 		this->last_frame = _frame_counter;
 		this->last_frame_server = _frame_counter;
+		this->lag_floor = 0;
+		this->lag_floor_valid = false;
+
+		/* The joining client does not exist yet, so it did not run Commands::SyncJoinCaches;
+		 * AfterLoadGame() performs the equivalent rebuild from the snapshot instead
+		 * (trigger masks, catchment, order counters, waiting-ticket index and passenger
+		 * tick caches). Every other peer already ran the command. The derived-state
+		 * digest recorded below is compared when the client returns ClientMapOk. */
 
 		/* Make a dump of the current game */
 		SaveModeFlags flags = SMF_NET_SERVER;
 		if (this->supports_zstd) flags |= SMF_ZSTD_OK;
+		/* Record derived-state digests of the exact snapshot state. The client
+		 * computes the same digest immediately after loading and returns it
+		 * with ClientMapOk, so join-time cache divergence is reported at once. */
+		this->join_state_digest = ComputeDerivedStateDigest();
+		this->join_state_digest_valid = true;
 		if (SaveWithFilter(this->savegame, true, flags) != SaveLoadResult::Ok) UserError("network savedump failed");
 	}
 
@@ -1163,6 +1323,8 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientAuthenticationRes
 
 	/* Reset 'lag' counters */
 	this->last_frame = this->last_frame_server = _frame_counter;
+	this->lag_floor = 0;
+	this->lag_floor_valid = false;
 
 	return NetworkRecvStatus::Okay;
 }
@@ -1245,10 +1407,29 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientGetMap(Packet &p)
 	return this->SendMap();
 }
 
-NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientMapOk(Packet &)
+NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientMapOk(Packet &p)
 {
 	/* Client has the map, now start syncing */
 	if (this->status == ClientStatus::DoneMap && !this->HasClientQuit()) {
+		/* Newer clients append a derived-state digest to ClientMapOk. */
+		if (this->join_state_digest_valid && p.CanDeserialiseBytes(DerivedStateDigest::FIELD_COUNT * sizeof(uint64_t), false)) {
+			std::array<uint64_t, DerivedStateDigest::FIELD_COUNT> values;
+			for (uint64_t &value : values) value = p.Recv_uint64();
+			const DerivedStateDigest client_digest = DerivedStateDigest::FromArray(values);
+			if (client_digest != this->join_state_digest) {
+				const std::string diff = this->join_state_digest.DifferenceSummary(client_digest);
+				Debug(desync, 1, "Client #{} join state digest mismatch: {}", this->client_id, diff);
+				extern void LogRemoteDesyncMsg(EconTime::Date date, EconTime::DateFract date_fract, uint8_t tick_skip_counter, ClientID src_id, std::string msg);
+				LogRemoteDesyncMsg(EconTime::CurDate(), EconTime::CurDateFract(), TickSkipCounter(), this->client_id,
+						fmt::format("join state digest mismatch: {}", diff));
+				/* A mismatched cache is already known to be inconsistent; do not let
+				 * this client enter the simulation after merely logging the issue. */
+				return this->SendError(NetworkErrorCode::Desync);
+			} else {
+				Debug(net, 3, "[{}] Client #{} join state digest matches", ServerNetworkGameSocketHandler::GetName(), this->client_id);
+			}
+		}
+
 		std::string client_name = this->GetClientName();
 
 		NetworkTextMessage(NetworkAction::ClientJoin, CC_DEFAULT, false, client_name, {}, this->client_id);
@@ -1268,6 +1449,8 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientMapOk(Packet &)
 		 *  we need it later on to make sure the client is not too slow */
 		this->last_frame = _frame_counter;
 		this->last_frame_server = _frame_counter;
+		this->lag_floor = 0;
+		this->lag_floor_valid = false;
 
 		for (NetworkClientSocket *new_cs : NetworkClientSocket::Iterate()) {
 			if (new_cs->status >= ClientStatus::Authorized) {
@@ -1439,6 +1622,10 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientDesyncMessage(Pac
 	std::string msg;
 	p.Recv_string(msg);
 	Debug(desync, 0, "Client-id {} desync msg: {}", this->client_id, msg);
+	/* The VENC load-time cached_max_range notices are emitted for every joining
+	 * client and would otherwise fill the server's remote message log. Keep them
+	 * local to the client; they are corrected immediately by SlProcessVENC(). */
+	if (msg.starts_with("[load]: vehicle cache mismatch: cached_max_range")) return NetworkRecvStatus::Okay;
 	extern void LogRemoteDesyncMsg(EconTime::Date date, EconTime::DateFract date_fract, uint8_t tick_skip_counter, ClientID src_id, std::string msg);
 	LogRemoteDesyncMsg(date, date_fract, tick_skip_counter, this->client_id, std::move(msg));
 	return NetworkRecvStatus::Okay;
@@ -1463,13 +1650,15 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientDesyncSyncData(Pa
 		for (uint j = 0; j < item_count; j++) {
 			if (j == 0) {
 				frame = p.Recv_uint32();
-				while (_network_sync_records[record_offset].frame != frame) {
-					if (record_count_offset == _network_sync_record_counts.size()) {
-						return NetworkRecvStatus::Okay;
-					}
+				/* The client may only have sent a suffix of its history, or the
+				 * frame may already have been trimmed from the server's ring.
+				 * Check the offset before indexing so a stale frame cannot read
+				 * past the end of the record buffer. */
+				while (record_count_offset < _network_sync_record_counts.size() && _network_sync_records[record_offset].frame != frame) {
 					record_offset += _network_sync_record_counts[record_count_offset];
 					record_count_offset++;
 				}
+				if (record_count_offset == _network_sync_record_counts.size()) return NetworkRecvStatus::Okay;
 				local_item_count = _network_sync_record_counts[record_count_offset];
 			} else {
 				event = (NetworkSyncRecordEvents)p.Recv_uint32();
@@ -1542,6 +1731,8 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientAck(Packet &p)
 		/* Now it is! Unpause the game */
 		this->status = ClientStatus::Active;
 		this->last_token_frame = _frame_counter;
+		this->lag_floor = 0;
+		this->lag_floor_valid = false;
 
 		/* Execute script for, e.g. MOTD */
 		IConsoleCmdExec("exec scripts/on_server_connect.scr 0");
@@ -1567,6 +1758,25 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientAck(Packet &p)
 	this->last_frame = frame;
 	/* With those 2 values we can calculate the lag realtime */
 	this->last_frame_server = _frame_counter;
+
+	/* Track the round-trip floor separately from the backlog: a client has to
+	 * ACK at least once per 10 simulated frames, so the reported difference is
+	 * network delay plus how far its simulation is behind. Keep the lowest
+	 * value as the delay floor. A new minimum is followed at once; the floor
+	 * never rises, otherwise a client that stays a few frames behind would
+	 * have its backlog folded into the floor. If the delay drops later the
+	 * floor only finds out by trying one frame lower now and then. */
+	if (this->status == ClientStatus::Active) {
+		const uint lag = NetworkCalculateLag(this);
+		if (!this->lag_floor_valid || lag < this->lag_floor) {
+			this->lag_floor = lag;
+			this->lag_floor_valid = true;
+			this->lag_floor_age = 0;
+		} else if (++this->lag_floor_age >= LAG_FLOOR_PROBE_INTERVAL && this->lag_floor > 0) {
+			this->lag_floor--;
+			this->lag_floor_age = 0;
+		}
+	}
 	return NetworkRecvStatus::Okay;
 }
 
@@ -2192,12 +2402,23 @@ void NetworkServer_Tick(bool send_frame)
 					cs->SendError(NetworkErrorCode::TimeoutComputer);
 					continue;
 				}
+
 				break;
 
 			case NetworkClientSocket::ClientStatus::Inactive:
 			case NetworkClientSocket::ClientStatus::Identify:
 			case NetworkClientSocket::ClientStatus::NewGRFsCheck:
 			case NetworkClientSocket::ClientStatus::Authorized:
+				if (cs->join_cache_sync_pending) {
+					/* Waiting for the cache-sync command before the snapshot: keep the start-up
+					 * timeout counters fresh, and resume once the command's frame has run. */
+					cs->last_frame = cs->last_frame_server = _frame_counter;
+					if (_frame_counter >= cs->join_cache_sync_target_frame ||
+							_frame_counter - cs->join_cache_sync_start_frame > JOIN_CACHE_SYNC_TIMEOUT_FRAMES) {
+						cs->SendMap();
+					}
+					break;
+				}
 				/* NewGRF check and authorized states should be handled almost instantly.
 				 * So give them some lee-way, likewise for the query with inactive. */
 				if (lag > _settings_client.network.max_init_time) {

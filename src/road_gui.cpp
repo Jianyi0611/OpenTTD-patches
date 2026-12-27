@@ -790,7 +790,7 @@ struct BuildRoadToolbarWindow : Window {
 	/** Same rule as rail: the native tunnel is opt-in, Ctrl always builds a real portal. */
 	bool UseLegacyTunnelPlacement() const
 	{
-		return !_underground_rail_view && _settings_game.construction.allow_legacy_rail_tunnels && !_ctrl_pressed;
+		return !_underground_rail_view && _settings_client.gui.allow_legacy_rail_tunnels && !_ctrl_pressed;
 	}
 
 	/** 1 exposed surface, 0 buried, -1 mixed; mirrors ClassifyUndergroundRailDrag. */
@@ -802,6 +802,30 @@ struct BuildRoadToolbarWindow : Window {
 			if (!IsValidTile(tile) || (GetTileMaxZ(tile) <= _rail_slice_level) != exposed) return -1;
 		}
 		return exposed ? 1 : 0;
+	}
+
+	void PlaceBuriedRoadStop(TileIndex start, TileIndex end, RoadStopType stop_type)
+	{
+		using BuriedStopCommand = Command<Commands::BuriedRoadStation>;
+		const auto &strings = GetRoadTypeInfo(this->roadtype)->strings;
+		const uint8_t kind = _roadstop_gui.orientation < DiagDirection::End ? 2 : 1;
+		const uint8_t dir = static_cast<uint8_t>(kind == 2 ? _roadstop_gui.orientation : (_roadstop_gui.orientation - DiagDirection::End));
+		const auto level = static_cast<int16_t>(_rail_slice_level);
+		const auto roadtype = static_cast<uint8_t>(_cur_roadtype);
+		const auto type = static_cast<uint8_t>(stop_type);
+		const auto cls = _roadstop_gui.sel_class;
+		const auto spec = _roadstop_gui.sel_type;
+		if (_remove_button_clicked) {
+			BuriedStopCommand::Post(strings.err_remove_station[stop_type], end, start, level, kind, roadtype, type, dir, true, cls, spec, StationID::Invalid());
+			return;
+		}
+		const StringID error = strings.err_build_station[stop_type];
+		auto place = [=](bool test, StationID join) {
+			if (test) return BuriedStopCommand::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuriedRoadStation>()),
+					end, start, level, kind, roadtype, type, dir, false, cls, spec, join).Succeeded();
+			return BuriedStopCommand::Post(error, end, start, level, kind, roadtype, type, dir, false, cls, spec, join);
+		};
+		ShowSelectStationIfNeeded(TileArea(start, end), std::move(place), level);
 	}
 
 	void OnPlaceObject([[maybe_unused]] Point pt, TileIndex tile) override
@@ -833,8 +857,13 @@ struct BuildRoadToolbarWindow : Window {
 				break;
 
 			case WID_ROT_DEPOT:
-				Command<Commands::BuildRoadDepot>::Post(GetRoadTypeInfo(this->roadtype)->strings.err_depot, CommandCallback::RoadDepot,
-						tile, _cur_roadtype, _road_depot_orientation);
+				if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
+					Command<Commands::BuildBuriedRoadDepot>::Post(GetRoadTypeInfo(this->roadtype)->strings.err_depot, CommandCallback::PlaySound_CONSTRUCTION_OTHER,
+							tile, int16_t(_rail_slice_level), _cur_roadtype, _road_depot_orientation);
+				} else {
+					Command<Commands::BuildRoadDepot>::Post(GetRoadTypeInfo(this->roadtype)->strings.err_depot, CommandCallback::RoadDepot,
+							tile, _cur_roadtype, _road_depot_orientation);
+				}
 				break;
 
 			case WID_ROT_BUILD_WAYPOINT:
@@ -972,12 +1001,13 @@ struct BuildRoadToolbarWindow : Window {
 							/* Same stretch semantics as the surface: interior tiles get
 							 * both directions, ends become stubs when nothing connects. */
 							const bool start_half = _place_road_dir == Axis::Y ? _place_road_start_half_y : _place_road_start_half_x;
+							const DisallowedRoadDirections one_way = !_remove_button_clicked && _one_way_button_clicked ? DRD_NORTHBOUND : DRD_NONE;
 							Command<Commands::BuildLongBuriedRoad>::Post(STR_ERROR_CAN_T_BUILD_ROAD_HERE,
 									end_tile, start_tile, static_cast<uint8_t>(_cur_roadtype), static_cast<uint8_t>(_place_road_dir),
-									start_half, _place_road_end_half, _remove_button_clicked, static_cast<int16_t>(_rail_slice_level));
-								break;
-							}
-							/* Exposed ground: fall through to the normal surface command. */
+									start_half, _place_road_end_half, _remove_button_clicked, static_cast<int16_t>(_rail_slice_level), one_way);
+							break;
+						}
+						/* Exposed ground: fall through to the normal surface command. */
 					}
 					bool start_half = _place_road_dir == Axis::Y ? _place_road_start_half_y : _place_road_start_half_x;
 
@@ -1024,7 +1054,8 @@ struct BuildRoadToolbarWindow : Window {
 						if (!on_bridge) break;
 						const RoadTypeInfo *rti = GetRoadTypeInfo(_cur_roadtype);
 						Command<Commands::BridgeRoadStop>::Post(_remove_button_clicked ? rti->strings.err_remove_station[RoadStopType::Bus] : rti->strings.err_build_station[RoadStopType::Bus],
-								deck_tile, deck_length, _remove_button_clicked, RoadStopType::Bus, StationID::Invalid(), _ctrl_pressed);
+								deck_tile, deck_length, _remove_button_clicked, RoadStopType::Bus, StationID::Invalid(), _ctrl_pressed,
+								_roadstop_gui.sel_class, _roadstop_gui.sel_type);
 						break;
 					}
 					if (_underground_rail_view) {
@@ -1034,12 +1065,7 @@ struct BuildRoadToolbarWindow : Window {
 							break;
 						}
 						if (terrain == 0) {
-							const uint8_t kind = _roadstop_gui.orientation < DiagDirection::End ? 2 : 1;
-							Command<Commands::BuriedRoadStation>::Post(GetRoadTypeInfo(this->roadtype)->strings.err_build_station[RoadStopType::Bus],
-									end_tile, start_tile, static_cast<int16_t>(_rail_slice_level), kind,
-									static_cast<uint8_t>(_cur_roadtype), static_cast<uint8_t>(RoadStopType::Bus),
-								static_cast<uint8_t>(kind == 2 ? _roadstop_gui.orientation : (_roadstop_gui.orientation - DiagDirection::End)),
-								_remove_button_clicked);
+							this->PlaceBuriedRoadStop(start_tile, end_tile, RoadStopType::Bus);
 							break;
 						}
 						/* Exposed ground: fall through to the normal surface stop. */
@@ -1067,7 +1093,8 @@ struct BuildRoadToolbarWindow : Window {
 						if (!on_bridge) break;
 						const RoadTypeInfo *rti = GetRoadTypeInfo(_cur_roadtype);
 						Command<Commands::BridgeRoadStop>::Post(_remove_button_clicked ? rti->strings.err_remove_station[RoadStopType::Truck] : rti->strings.err_build_station[RoadStopType::Truck],
-								deck_tile, deck_length, _remove_button_clicked, RoadStopType::Truck, StationID::Invalid(), _ctrl_pressed);
+								deck_tile, deck_length, _remove_button_clicked, RoadStopType::Truck, StationID::Invalid(), _ctrl_pressed,
+								_roadstop_gui.sel_class, _roadstop_gui.sel_type);
 						break;
 					}
 					if (_underground_rail_view) {
@@ -1077,12 +1104,7 @@ struct BuildRoadToolbarWindow : Window {
 							break;
 						}
 						if (terrain == 0) {
-							const uint8_t kind = _roadstop_gui.orientation < DiagDirection::End ? 2 : 1;
-							Command<Commands::BuriedRoadStation>::Post(GetRoadTypeInfo(this->roadtype)->strings.err_build_station[RoadStopType::Truck],
-									end_tile, start_tile, static_cast<int16_t>(_rail_slice_level), kind,
-									static_cast<uint8_t>(_cur_roadtype), static_cast<uint8_t>(RoadStopType::Truck),
-								static_cast<uint8_t>(kind == 2 ? _roadstop_gui.orientation : (_roadstop_gui.orientation - DiagDirection::End)),
-								_remove_button_clicked);
+							this->PlaceBuriedRoadStop(start_tile, end_tile, RoadStopType::Truck);
 							break;
 						}
 						/* Exposed ground: fall through to the normal surface stop. */
@@ -1100,9 +1122,15 @@ struct BuildRoadToolbarWindow : Window {
 					break;
 				}
 
-				case DDSP_CONVERT_ROAD:
-					Command<Commands::ConvertRoad>::Post(GetRoadTypeInfo(this->roadtype)->strings.err_convert_road, CommandCallback::PlaySound_CONSTRUCTION_OTHER, end_tile, start_tile, _cur_roadtype, _ctrl_pressed);
+				case DDSP_CONVERT_ROAD: {
+					const StringID error = GetRoadTypeInfo(this->roadtype)->strings.err_convert_road;
+					if (_underground_rail_view) {
+						Command<Commands::ConvertRoadAtLevel>::Post(error, CommandCallback::PlaySound_CONSTRUCTION_OTHER, end_tile, start_tile, _cur_roadtype, _ctrl_pressed, int16_t(_rail_slice_level));
+					} else {
+						Command<Commands::ConvertRoad>::Post(error, CommandCallback::PlaySound_CONSTRUCTION_OTHER, end_tile, start_tile, _cur_roadtype, _ctrl_pressed);
+					}
 					break;
+				}
 			}
 		}
 	}
@@ -1946,8 +1974,10 @@ static constexpr std::initializer_list<NWidgetPart> _nested_road_station_picker_
 						NWidget(WWT_TEXTBTN, Colours::Grey, WID_BROS_LT_ON), SetMinimalSize(60, 12),
 								SetStringTip(STR_STATION_BUILD_COVERAGE_ON, STR_STATION_BUILD_COVERAGE_AREA_ON_TOOLTIP),
 					EndContainer(),
-					NWidget(WWT_TEXTBTN, Colours::Grey, WID_BROS_BRIDGE_PLATFORM), SetFill(1, 0),
-							SetStringTip(STR_BUILD_BRIDGE_ROAD_STOP, STR_BUILD_BRIDGE_ROAD_STOP_TIP),
+					NWidget(NWID_HORIZONTAL), SetPIPRatio(1, 0, 1),
+						NWidget(WWT_TEXTBTN, Colours::Grey, WID_BROS_BRIDGE_PLATFORM), SetMinimalSize(180, 12),
+								SetStringTip(STR_BUILD_BRIDGE_ROAD_STOP, STR_BUILD_BRIDGE_ROAD_STOP_TIP),
+					EndContainer(),
 					NWidget(WWT_EMPTY, Colours::Invalid, WID_BROS_ACCEPTANCE), SetFill(1, 1), SetResize(1, 0), SetMinimalTextLines(2, 0),
 				EndContainer(),
 			EndContainer(),

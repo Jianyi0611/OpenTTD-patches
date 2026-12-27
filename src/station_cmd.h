@@ -14,10 +14,20 @@
 #include "cargo_type.h"
 #include "direction_type.h"
 #include "station_type.h"
+#include "tilearea_type.h"
 #include "newgrf_station_id.h"
 
+#include <span>
+#include <vector>
+
 enum RailType : uint8_t;
+enum Track : uint8_t;
+enum TrackBits : uint8_t;
 enum RoadType : uint8_t;
+
+CommandCost CheckDiagonalPlatformBridgeAbove(TileIndex tile, TrackBits tracks, TrackBits platforms);
+struct TileInfo;
+void DrawBuriedDiagonalPlatform(TileInfo &ti, Track track, int16_t level, const BaseStation &st);
 
 /** Station naming classes. */
 enum class StationNaming : uint8_t {
@@ -31,16 +41,21 @@ enum class StationNaming : uint8_t {
 
 StringID GenerateStationName(Station *st, TileIndex tile, StationNaming name_class, bool force_change = false);
 
+struct RailPlatformPosition;
+std::vector<StationID> GetAdjacentBuriedFacilities(TileArea area, int level, CompanyID company, bool waypoint, std::span<const RailPlatformPosition> pieces = {});
 CommandCost FindAdjacentUndergroundStation(TileArea area, int level, CompanyID company, Station *&st);
 
 DEF_CMD_TUPLE(Commands::ClearBuriedArea, CmdClearBuriedArea, {}, CommandType::LandscapeConstruction, CmdDataT<TileIndex, int16_t, bool>)
-DEF_CMD_TUPLE(Commands::BuriedRailDepot, CmdBuriedRailDepot, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<int16_t, DiagDirection, RailType>)
-DEF_CMD_TUPLE(Commands::RemoveBuriedFacility, CmdRemoveBuriedFacility, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<int16_t, bool, TileIndex, bool>)
-DEF_CMD_TUPLE(Commands::BuriedFacility, CmdBuriedFacility, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TileIndex, int16_t, Axis, StationClassID, uint16_t, RailType, StationID, bool>)
+DEF_CMD_TUPLE(Commands::RemoveBuriedFacility, CmdRemoveBuriedFacility, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<int16_t, bool, TileIndex, bool, Track>)
+DEF_CMD_TUPLE(Commands::BuildBuriedRailDepot, CmdBuildBuriedRailDepot, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<int16_t, RailType, DiagDirection>)
+DEF_CMD_TUPLE(Commands::RemoveBuriedRailDepot, CmdRemoveBuriedRailDepot, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<int16_t, bool>)
+DEF_CMD_TUPLE(Commands::BuriedFacility, CmdBuriedFacility, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TileIndex, int16_t, Axis, StationClassID, uint16_t, RailType, StationID, bool, Track>)
 DEF_CMD_TUPLE   (Commands::BridgePlatform, CmdBridgePlatform, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<uint8_t, bool, StationID, bool, StationClassID, uint16_t, uint8_t>)
-DEF_CMD_TUPLE   (Commands::BridgeRoadStop, CmdBridgeRoadStop, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<uint8_t, bool, RoadStopType, StationID, bool>)
+DEF_CMD_TUPLE   (Commands::BridgeRoadStop, CmdBridgeRoadStop, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<uint8_t, bool, RoadStopType, StationID, bool, RoadStopClassID, uint16_t>)
 DEF_CMD_TUPLE   (Commands::BuildDock,                      CmdBuildDock,                       CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<StationID, bool>)
 DEF_CMD_TUPLE   (Commands::BuildRailStation,               CmdBuildRailStation, CMD_NO_WATER | CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<RailType, Axis, uint8_t, uint8_t, StationClassID, uint16_t, StationID, bool>)
+DEF_CMD_TUPLE   (Commands::BuildDiagonalRailStation,       CmdBuildDiagonalRailStation, CMD_NO_WATER | CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TileIndex, Track, StationID, bool>)
+DEF_CMD_TUPLE   (Commands::RemoveDiagonalRailStation,      CmdRemoveDiagonalRailStation,         {}, CommandType::LandscapeConstruction, CmdDataT<TileIndex, Track, bool>)
 DEF_CMD_TUPLE   (Commands::RemoveFromRailStation,          CmdRemoveFromRailStation,                 {}, CommandType::LandscapeConstruction, CmdDataT<TileIndex, bool>)
 DEF_CMD_TUPLE   (Commands::BuildRoadStop,                  CmdBuildRoadStop,    CMD_NO_WATER | CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<uint8_t, uint8_t, RoadStopType, bool, DiagDirection, RoadType, RoadStopClassID, uint16_t, StationID, bool>)
 DEF_CMD_TUPLE   (Commands::RemoveRoadStop,                 CmdRemoveRoadStop,                        {}, CommandType::LandscapeConstruction, CmdDataT<uint8_t, uint8_t, RoadStopType, bool>)

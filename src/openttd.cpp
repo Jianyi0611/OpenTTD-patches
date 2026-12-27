@@ -42,6 +42,9 @@
 #include "console_func.h"
 #include "screenshot.h"
 #include "network/network.h"
+#include "network/network_internal.h"
+#include "debug_port/debug_port.h"
+#include "debug_port/train_data.h"
 #include "network/network_func.h"
 #include "ai/ai.hpp"
 #include "ai/ai_config.hpp"
@@ -86,6 +89,7 @@
 #include "bridge_signal_map.h"
 #include "zoning.h"
 #include "cargopacket.h"
+#include "passenger_journey.h"
 #include "string_func_extra.h"
 #include "industry.h"
 #include "network/network_gui.h"
@@ -125,6 +129,7 @@
 #	include <emscripten/html5.h>
 #endif
 
+#include "pxp_relief.h"
 #include "safeguards.h"
 
 void CallLandscapeTick();
@@ -1043,7 +1048,9 @@ int openttd_main(std::span<char * const> arguments)
 
 	_general_worker_pool.Start("ottd:worker", 8);
 
+	if (_network_available) DebugPort::Start();
 	VideoDriver::GetInstance()->MainLoop();
+	DebugPort::Stop();
 
 	_general_worker_pool.Stop();
 
@@ -1329,6 +1336,7 @@ static void UpdateSocialIntegration(GameMode game_mode)
 
 void SwitchToMode(SwitchMode new_mode)
 {
+	if (new_mode != SwitchMode::SaveGame) RailRelief::Reset();
 	/* If we are saving something, the network stays in its current state */
 	if (new_mode != SwitchMode::SaveGame) {
 		/* If the network is active, make it not-active */
@@ -1645,7 +1653,10 @@ void StateGameLoop()
 			Game::GameLoop();
 		}
 #endif
-		UpdateLandscapingLimits();
+			/* Requests made by production and scripts this tick are sold now, so no
+			 * pending sale is left behind when the map is sent to a joining client. */
+			SellRequestedPassengerTickets();
+			UpdateLandscapingLimits();
 
 		CallWindowGameTickEvent();
 		NewsLoop();
@@ -1837,6 +1848,7 @@ void GameLoop()
 	if (_network_available) NetworkBackgroundLoop();
 
 	DebugSendRemoteMessages();
+	if (DebugPort::Enabled()) DebugPort::BeginTrainSample(_state_ticks.base(), _frame_counter);
 
 	if (_networking && !HasModalProgress()) {
 		/* Multiplayer */
@@ -1851,6 +1863,13 @@ void GameLoop()
 		StateGameLoop();
 	}
 	ExecuteCommandQueue();
+	RailRelief::Tick();
+
+	if (DebugPort::Enabled() && !HasModalProgress()) {
+		const char *mode = _game_mode == GameMode::Normal ? "game" : _game_mode == GameMode::Editor ? "editor" : "menu";
+		const char *role = !_networking ? "offline" : _network_server ? "server" : "client";
+		DebugPort::Publish({role, mode, _networking, _pause_mode.Any(), _state_ticks.base(), _frame_counter});
+	}
 
 	if (_pause_mode.None() && _display_opt.Test(DisplayOption::FullAnimation)) {
 		extern std::mutex _cur_palette_mutex;

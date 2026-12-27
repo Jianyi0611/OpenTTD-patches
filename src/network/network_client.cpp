@@ -9,6 +9,7 @@
 
 #include "../stdafx.h"
 #include "network_gui.h"
+#include "network_debug_access.h"
 #include "../sl/saveload_filter.h"
 #include "../sl/saveload_func.h"
 #include "../command_func.h"
@@ -21,6 +22,7 @@
 #include "../company_gui.h"
 #include "../core/random_func.hpp"
 #include "../date_func.h"
+#include "../derived_state_digest.h"
 #include "../gfx_func.h"
 #include "../map_func.h"
 #include "../error.h"
@@ -46,6 +48,7 @@
 
 #include "table/strings.h"
 
+#include "../debug_port/debug_port.h"
 #include "../safeguards.h"
 
 /* This file handles all the client-commands */
@@ -142,6 +145,20 @@ void ClientNetworkEmergencySave()
 }
 
 
+namespace {
+
+using DebugLogin = NetworkDebugSession::State;
+NetworkDebugSession debug_session;
+
+void ClearDebugLogin()
+{
+	debug_session = {};
+	CloseWindowById(WindowClass::Network, NetworkWindowNumber::Debug);
+	DebugPort::Stop();
+}
+
+} // namespace
+
 /**
  * Create a new socket for the client side of the game connection.
  * @param s The socket to connect with.
@@ -152,6 +169,7 @@ ClientNetworkGameSocketHandler::ClientNetworkGameSocketHandler(SOCKET s, std::st
 {
 	assert(ClientNetworkGameSocketHandler::my_client == nullptr);
 	ClientNetworkGameSocketHandler::my_client = this;
+	ClearDebugLogin();
 }
 
 /** Clear whatever we assigned. */
@@ -177,6 +195,7 @@ ClientNetworkGameSocketHandler::~ClientNetworkGameSocketHandler()
 
 NetworkRecvStatus ClientNetworkGameSocketHandler::CloseConnection(NetworkRecvStatus status)
 {
+	ClearDebugLogin();
 	assert(status != NetworkRecvStatus::Okay);
 	if (this->IsPendingDeletion()) return status;
 
@@ -331,6 +350,7 @@ void ClientNetworkGameSocketHandler::ClientError(NetworkRecvStatus res)
 				_last_sync_date_fract = EconTime::CurDateFract();
 				_last_sync_tick_skip_counter = TickSkipCounter();
 				_last_sync_frame_counter = _sync_frame;
+				_network_sync_missed_checks = 0;
 				_network_sync_records.clear();
 				_network_sync_record_counts.clear();
 
@@ -344,7 +364,8 @@ void ClientNetworkGameSocketHandler::ClientError(NetworkRecvStatus res)
 
 				_sync_frame = 0;
 			} else if (_sync_frame < _frame_counter) {
-				Debug(net, 1, "Missed frame for sync-test: {} / {}", _sync_frame, _frame_counter);
+				++_network_sync_missed_checks;
+				Debug(net, 1, "Missed frame for sync-test: {} / {} ({} missed since last sync)", _sync_frame, _frame_counter, _network_sync_missed_checks);
 				_sync_frame = 0;
 			}
 		}
@@ -368,7 +389,7 @@ void ClientNetworkGameSocketHandler::ClientError(NetworkRecvStatus res)
 
 	if (!check_sync()) return false;
 
-	if (_network_sync_record_counts.size() >= 128) {
+	if (_network_sync_record_counts.size() >= SYNC_CLIENT_HISTORY_FRAMES) {
 		/* Remove records from start of queue */
 		_network_sync_records.erase(_network_sync_records.begin(), _network_sync_records.begin() + _network_sync_record_counts[0]);
 		_network_sync_record_counts.pop_front();
@@ -585,6 +606,10 @@ NetworkRecvStatus ClientNetworkGameSocketHandler::SendMapOk()
 	my_client->status = ServerStatus::Active;
 
 	auto p = std::make_unique<Packet>(my_client, PacketGameType::ClientMapOk, TCP_MTU);
+	/* Send the derived-state digest of the freshly loaded snapshot so the server
+	 * can compare it against the digest it took when writing the map. Older
+	 * servers ignore the extra fields; older clients simply omit them. */
+	for (uint64_t value : ComputeDerivedStateDigest().ToArray()) p->Send_uint64(value);
 	my_client->SendPacket(std::move(p));
 	return NetworkRecvStatus::Okay;
 }
@@ -698,15 +723,37 @@ NetworkRecvStatus ClientNetworkGameSocketHandler::SendDesyncSyncData()
 	}
 
 	auto p = std::make_unique<Packet>(my_client, PacketGameType::ClientDesyncSyncData, TCP_MTU);
-	p->Send_uint32((uint32_t)_network_sync_record_counts.size());
+	/* The history ring can hold more frames than one TCP_MTU packet can carry.
+	 * Sending all of them would overrun Packet's limit (asserting in debug builds)
+	 * or produce an oversized/truncated packet that the server rejects. Send the
+	 * newest whole frames that fit; the server's larger ring still locates them. */
+	const size_t packet_budget = p->GetSerialisationLimit() - p->GetSerialisationBuffer().size();
+	if (packet_budget <= sizeof(uint32_t)) {
+		Debug(net, 0, "Network sync record error: packet has no room for sync history");
+		return NetworkRecvStatus::Okay;
+	}
+	const size_t frames_to_send = SyncHistoryFramesThatFit(_network_sync_record_counts, packet_budget - sizeof(uint32_t));
+	if (frames_to_send == 0) {
+		Debug(net, 0, "Network sync record error: newest sync frame is too large for one packet");
+		return NetworkRecvStatus::Okay;
+	}
+	const size_t first_frame = _network_sync_record_counts.size() - frames_to_send;
+	if (first_frame != 0) {
+		Debug(net, 2, "Sending the newest {} of {} sync history frames to fit the packet", frames_to_send, _network_sync_record_counts.size());
+	}
+
+	p->Send_uint32(static_cast<uint32_t>(frames_to_send));
 	uint32_t offset = 0;
-	for (uint32_t count : _network_sync_record_counts) {
-		p->Send_uint32(count);
-		for (uint i = 0; i < count; i++) {
-			const NetworkSyncRecord &record = _network_sync_records[offset + i];
-			p->Send_uint32(record.frame);
-			p->Send_uint32(record.seed_1);
-			p->Send_uint64(record.state_checksum);
+	for (size_t i = 0; i < _network_sync_record_counts.size(); ++i) {
+		const uint32_t count = _network_sync_record_counts[i];
+		if (i >= first_frame) {
+			p->Send_uint32(count);
+			for (uint j = 0; j < count; j++) {
+				const NetworkSyncRecord &record = _network_sync_records[offset + j];
+				p->Send_uint32(record.frame);
+				p->Send_uint32(record.seed_1);
+				p->Send_uint64(record.state_checksum);
+			}
 		}
 		offset += count;
 	}
@@ -1204,9 +1251,11 @@ NetworkRecvStatus ClientNetworkGameSocketHandler::ReceiveServerFrame(Packet &p)
 	Debug(net, 7, "Received FRAME {}", _frame_counter_server);
 
 	/* Let the server know that we received this frame correctly
-	 *  We do this only once per day, to save some bandwidth ;) */
+	 *  We do this only once in a while, to save some bandwidth. The server
+	 *  uses it to measure our frame lag (and backlog above the round-trip
+	 *  floor), so don't wait too long. */
 	if (!_network_first_time && last_ack_frame < _frame_counter) {
-		last_ack_frame = _frame_counter + DAY_TICKS;
+		last_ack_frame = _frame_counter + 10;
 		Debug(net, 7, "Sent ACK at {}", _frame_counter);
 		SendAck();
 	}
@@ -1410,6 +1459,110 @@ NetworkRecvStatus ClientNetworkGameSocketHandler::ReceiveServerNewGame(Packet &)
 	if (this->status == ServerStatus::Active) ClientNetworkEmergencySave();
 
 	return NetworkRecvStatus::ServerError;
+}
+
+bool ClientNetworkGameSocketHandler::HasDebugAccess()
+{
+	return IsConnected() && debug_session.state == DebugLogin::Granted;
+}
+
+bool ClientNetworkGameSocketHandler::IsDebugPortStopped()
+{
+	return debug_session.stopped;
+}
+
+void ClientNetworkGameSocketHandler::ToggleDebugPort()
+{
+	if (!HasDebugAccess()) return;
+	debug_session.stopped = DebugPort::Enabled();
+	if (debug_session.stopped) {
+		DebugPort::Stop();
+	} else {
+		DebugPort::StartAuthorizedClient();
+	}
+}
+
+void ClientNetworkGameSocketHandler::ShowDebugWindow()
+{
+	if (!HasDebugAccess()) {
+		IConsolePrint(CC_WARNING, "Use debug_access first.");
+		return;
+	}
+	UpdateNetworkDebugWindow(debug_session.frame, debug_session.tick, true);
+}
+
+void ClientNetworkGameSocketHandler::RequestDebugAccess(std::string_view password)
+{
+	if (!IsConnected() || _network_first_time || !my_client->send_encryption_handler || !my_client->receive_encryption_handler) {
+		IConsolePrint(CC_ERROR, "Debug access requires a fully joined, encrypted connection.");
+		return;
+	}
+	if (debug_session.state != DebugLogin::Idle) {
+		IConsolePrint(CC_WARNING, "Debug access already active or pending. Use debug_status or debug_logout.");
+		return;
+	}
+	NetworkSharedSecrets secrets;
+	auto key = NetworkDebugPasswordKey(password);
+	auto result = my_client->SendKeyPasswordPacket(PacketGameType::ClientDebugAccess, secrets, key, std::nullopt);
+	crypto_wipe(key.data(), key.size());
+	if (result != NetworkRecvStatus::Okay) {
+		IConsolePrint(CC_ERROR, "Unable to submit debug access request.");
+		return;
+	}
+	debug_session.state = DebugLogin::Pending;
+	IConsolePrint(CC_INFO, "Debug access requested.");
+}
+
+void ClientNetworkGameSocketHandler::DebugControl(DebugAccessControl control)
+{
+	if (!IsConnected() || _network_first_time) {
+		IConsolePrint(CC_ERROR, "Join a server first.");
+		return;
+	}
+	if (control == DebugAccessControl::Logout) {
+		if (debug_session.state == DebugLogin::LoggingOut) return;
+		ClearDebugLogin();
+		debug_session.state = DebugLogin::LoggingOut;
+	} else if (!HasDebugAccess()) {
+		IConsolePrint(CC_INFO, debug_session.state == DebugLogin::Idle ? "Debug access inactive." : "Debug access pending.");
+		return;
+	}
+	auto packet = std::make_unique<Packet>(my_client, PacketGameType::ClientDebugControl, TCP_MTU);
+	packet->Send_uint8(to_underlying(control));
+	my_client->SendPacket(std::move(packet));
+}
+
+NetworkRecvStatus ClientNetworkGameSocketHandler::ReceiveServerDebugAccess(Packet &p)
+{
+	if (this->status != ServerStatus::Active || !this->receive_encryption_handler ||
+			!this->send_encryption_handler || p.RemainingBytesToTransfer() < 1) return NetworkRecvStatus::MalformedPacket;
+	const auto result = static_cast<DebugAccessReply>(p.Recv_uint8());
+	const bool stamp = result == DebugAccessReply::Granted || result == DebugAccessReply::Status;
+	if (p.RemainingBytesToTransfer() != (stamp ? 12U : 0U)) return NetworkRecvStatus::MalformedPacket;
+	const auto frame = stamp ? p.Recv_uint32() : 0;
+	const auto tick = stamp ? p.Recv_uint64() : 0;
+	using Action = NetworkDebugSession::Action;
+	const auto action = debug_session.Receive(result, frame, tick);
+	if (action == Action::Ignore) return NetworkRecvStatus::Okay;
+	if (action == Action::Open || action == Action::Refresh) {
+		if (action == Action::Open) {
+			DebugPort::StartAuthorizedClient();
+			IConsolePrint(CC_INFO, "Debug access granted (read-only).");
+		}
+		UpdateNetworkDebugWindow(frame, tick, action == Action::Open);
+		IConsolePrint(CC_INFO, "Debug server frame={} tick={} local API={}", frame, tick, DebugPort::Enabled() ? "on" : "off");
+		return NetworkRecvStatus::Okay;
+	}
+	ClearDebugLogin();
+	switch (result) {
+		case DebugAccessReply::Denied: IConsolePrint(CC_ERROR, "Debug access denied. If still joining, retry after catching up."); break;
+		case DebugAccessReply::Disabled: IConsolePrint(CC_WARNING, "Debug access disabled on server."); break;
+		case DebugAccessReply::Revoked: IConsolePrint(CC_WARNING, "Debug access revoked."); break;
+		case DebugAccessReply::LoggedOut: IConsolePrint(CC_INFO, "Debug access logged out."); break;
+		case DebugAccessReply::Cooldown: IConsolePrint(CC_WARNING, "Debug access temporarily limited. Retry in 30 seconds."); break;
+		default: return NetworkRecvStatus::MalformedPacket;
+	}
+	return NetworkRecvStatus::Okay;
 }
 
 NetworkRecvStatus ClientNetworkGameSocketHandler::ReceiveServerRemoteConsoleCommand(Packet &p)

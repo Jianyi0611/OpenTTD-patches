@@ -25,8 +25,9 @@ void ShowStationViewWindow(StationID station);
 void UpdateAllStationVirtCoords();
 void ClearAllStationCachedNames();
 
-CargoArray GetProductionAroundTiles(TileIndex tile, int w, int h, int rad);
-std::pair<CargoArray, CargoTypes> GetAcceptanceAroundTiles(TileIndex tile, int w, int h, int rad);
+class BitmapTileArea;
+CargoArray GetProductionAroundTiles(TileIndex tile, int w, int h, int rad, const BitmapTileArea *coverage = nullptr);
+std::pair<CargoArray, CargoTypes> GetAcceptanceAroundTiles(TileIndex tile, int w, int h, int rad, const BitmapTileArea *coverage = nullptr);
 
 void UpdateStationAcceptance(Station *st, bool show_msg);
 CargoTypes GetAcceptanceMask(const Station *st);
@@ -34,7 +35,6 @@ CargoTypes GetCargoWaitingMask(const Station *st);
 
 void SetRailStationTileFlags(TileIndex tile, const StationSpec *statspec);
 TileArea GetLayeredRailPlatformArea(const Train *part, const BaseStation *station, bool approaching = false);
-TileArea GetBuriedPlatformExtent(int level, TileIndex tile, uint16_t facility);
 void RefreshLayeredPlatformLayouts(Station *st, bool buried);
 const DrawTileSprites *GetStationTileLayout(StationType st, uint8_t gfx);
 void StationPickerDrawSprite(int x, int y, StationType st, RailType railtype, RoadType roadtype, int image);

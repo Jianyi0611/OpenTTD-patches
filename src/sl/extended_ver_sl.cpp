@@ -44,6 +44,8 @@
 #include "../map_func.h"
 #include "../underground_reservation.h"
 #include "../underground_detector.h"
+#include "../underground_road.h"
+#include "../train.h"
 #include "../tracerestrict.h"
 #include "../rev.h"
 #include "../strings_func.h"
@@ -287,16 +289,18 @@ const std::initializer_list<SlxiSubChunkInfo> _sl_xv_sub_chunk_infos = {
 	{ XSLFI_WAIT_COUPLE_SLOT, XSCF_NULL, 1, 1, "wait_couple_slot", nullptr, nullptr, nullptr },
 	{ XSLFI_DECOUPLE_KEEP_LATENESS, XSCF_NULL, 1, 1, "decouple_keep_lateness", nullptr, nullptr, nullptr },
 	{ XSLFI_WAIT_COUPLE_CRITERIA, XSCF_NULL, 3, 3, "wait_couple_criteria", nullptr, nullptr, nullptr },
+	{ XSLFI_DIAGONAL_RAIL_STATIONS,         XSCF_NULL,                2,   2, "diagonal_rail_stations",          nullptr, nullptr, nullptr          },
 	{ XSLFI_AIRCRAFT_ROLLING_RESERVATION,     XSCF_NULL,                9,   9, "aircraft_rolling_reservation",     nullptr, nullptr, nullptr          },
 	{ XSLFI_EXTERNAL_CONNECTIONS, XSCF_NULL, 19, 19, "external_connections", nullptr, nullptr, "EXCT,EXBR" },
 	{ XSLFI_AIRCRAFT_LANDING_BRAKE, XSCF_NULL, 1, 1, "aircraft_landing_brake", nullptr, nullptr, nullptr },
-	{ XSLFI_UNDERGROUND_RAIL, XSCF_NULL, 12, 20, "underground_rail", nullptr, nullptr, nullptr },
+	{ XSLFI_UNDERGROUND_RAIL, XSCF_NULL, 12, 25, "underground_rail", nullptr, nullptr, nullptr },
 	{ XSLFI_RAIL_TUNNEL_MIGRATION_STARTED, XSCF_IGNORABLE_UNKNOWN, 2, 2, "rail_tunnel_migration_started", nullptr, nullptr, "UTMR" },
 	{ XSLFI_BRIDGE_PLATFORMS, XSCF_NULL, 7, 7, "bridge_platforms", nullptr, nullptr, nullptr },
-		{ XSLFI_PASSENGER_DESTINATIONS, XSCF_NULL, 17, 17, "passenger_destinations", nullptr, nullptr, nullptr },
+					{ XSLFI_PASSENGER_DESTINATIONS, XSCF_NULL, 22, 22, "passenger_destinations", nullptr, nullptr, nullptr },
 	{ XSLFI_AIRPORT_GRF_TILES, XSCF_NULL, 3, 3, "airport_grf_tiles", nullptr, nullptr, nullptr },
-	{ XSLFI_UNDERGROUND_ROAD, XSCF_NULL, 1, 1, "underground_road", nullptr, nullptr, "BRSR,BRPT" },
-	{ XSLFI_BRIDGE_ROAD_STOP, XSCF_NULL, 1, 1, "bridge_road_stop", nullptr, nullptr, nullptr },
+	{ XSLFI_UNDERGROUND_ROAD, XSCF_NULL, 2, 4, "underground_road", nullptr, nullptr, "BRSR,BRPT" },
+	{ XSLFI_BRIDGE_ROAD_STOP, XSCF_NULL, 2, 2, "bridge_road_stop", nullptr, nullptr, nullptr },
+	{ XSLFI_BURIED_DEPOT_SHELTER, XSCF_NULL, 1, 1, "pxp_buried_depot_shelter", nullptr, nullptr, nullptr },
 };
 
 /**
@@ -387,6 +391,9 @@ void SlXvSetCurrentState()
 		_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = _underground_reservations.Claims().empty() ? 4 : 5;
 	}
 	for (const auto &[owner, claim] : _underground_reservations.Claims()) {
+		/* v5 assumes every planned step is held. Keep the booked end once the
+		 * train has an unreserved continuation, even with no buried signals. */
+		if (claim.end != claim.route.size() && _sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] < 6) _sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 6;
 		const auto gap = std::adjacent_find(claim.route.begin(), claim.route.end(), [](const auto &a, const auto &b) { return !b.Continues(a); });
 		if (gap != claim.route.end()) {
 			_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 13;
@@ -415,9 +422,38 @@ void SlXvSetCurrentState()
 		}
 		if (rail.legacy_signal != BuriedLegacySignal::None) _sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 19;
 	}
+	if (std::ranges::any_of(_buried_tracks, [](const auto &item) { return item.second.platform_bits != 0; })) {
+		_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 21;
+	}
+	if (_underground_reservations.HasSharedPieces()) _sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 22;
+	if (std::ranges::any_of(_buried_tracks, [](const auto &item) { return item.second.depot != UINT16_MAX; })) {
+		_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 23;
+	}
+	/* Older readers drop the pending replan of a discarded suffix. */
+	if (_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] == 24 &&
+			std::ranges::none_of(_underground_reservations.Claims(), [](const auto &item) { return item.second.suffix_discarded; })) {
+		_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 23;
+	}
+	/* Pending coupling contacts are in-flight authorisations that older
+	 * readers would silently drop. Keep this after the v24 downgrade above. */
+	if (_underground_reservations.HasPendingCoupleContacts()) _sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 25;
+	if (std::ranges::any_of(_buried_roads, [](const auto &item) { return item.second.one_way.Any(); })) {
+		_sl_xv_feature_versions[XSLFI_UNDERGROUND_ROAD] = 3;
+	}
+	if (std::ranges::any_of(_buried_roads, [](const auto &item) { return item.second.depot != UINT16_MAX; })) {
+		_sl_xv_feature_versions[XSLFI_UNDERGROUND_ROAD] = 4;
+	}
 	for (const auto *slot : TraceRestrictSlot::Iterate()) {
 		if (slot->automatic_yield_level == INT16_MIN) continue;
 		_sl_xv_feature_versions[XSLFI_AUTOMATIC_YIELD] = 12;
+		break;
+	}
+	/* The 32-bit vehicle flags already carry the marker. Advertise it only
+	 * for saves that need a reader able to distinguish the depot layers. */
+	_sl_xv_feature_versions[XSLFI_BURIED_DEPOT_SHELTER] = 0;
+	for (const Train *part : Train::Iterate()) {
+		if (!part->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) continue;
+		_sl_xv_feature_versions[XSLFI_BURIED_DEPOT_SHELTER] = 1;
 		break;
 	}
 	if (Map::SizeX() > 8192 || Map::SizeY() > 8192) {

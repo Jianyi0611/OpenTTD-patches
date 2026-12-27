@@ -323,6 +323,7 @@ bool FreeTrackTile(const Train *v, TileIndex tile, Trackdir td, const Train *dep
 	const Track track = TrackdirToTrack(td);
 	bool blocked = false;
 	for (const Train *part : VehiclesOnTile<VehicleType::Train>(tile)) {
+		if (IsTrainInUndergroundLayer(part)) continue;
 		if (part->Primary() != v->Primary() && (departing == nullptr || part->Primary() != departing->Primary()) && ((part->track & TrackToTrackBits(track)) != TRACK_BIT_NONE || TracksOverlap(part->track | TrackToTrackBits(track)))) {
 			blocked = true;
 			break;
@@ -430,7 +431,7 @@ std::optional<uint> RouteToRole(const Area &area, const Train *v, TileIndex star
 						 * without executing its program. Keep this probe read-only. */
 						if (std::ranges::any_of(path, [](const auto &step) {
 							const auto rail = _buried_tracks.find({std::min(step.entry_level, step.exit_level), step.tile});
-							return rail != _buried_tracks.end() && (rail->second.facility != UINT16_MAX ||
+							return rail != _buried_tracks.end() && (rail->second.HasFacility() ||
 									(HasBit(rail->second.signals, step.direction) && rail->second.signal_programs[TrackdirToTrack(step.direction)] != 0));
 						})) continue;
 						if (free_path && std::ranges::any_of(_underground_reservations.Claims(), [&](const auto &entry) {
@@ -442,7 +443,8 @@ std::optional<uint> RouteToRole(const Area &area, const Train *v, TileIndex star
 						})) continue;
 					}
 					AutoYieldTrack onward(v);
-					if (!onward.FollowFromUndergroundExit(exit, ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit))))) continue;
+					const auto outward = GetExtraplanarPortalOutwardDir(exit);
+					if (outward == DiagDirection::Invalid || !onward.FollowFromUndergroundExit(exit, outward)) continue;
 					for (const Trackdir td : SetTrackdirBitIterator(onward.new_td_bits)) queue.push({onward.new_tile, td, current.distance + distance + 2});
 				}
 				continue;
@@ -1729,12 +1731,13 @@ OutletProof ComputeOutlet(const Area &area, const Train *v, TileIndex start = IN
 					FindUndergroundConnections(mouth, exit, &pieces, v);
 					for (const auto &piece : pieces) {
 						const auto rail = _buried_tracks.find({std::min(piece.entry_level, piece.exit_level), piece.tile});
-						if (rail == _buried_tracks.end() || rail->second.facility != UINT16_MAX ||
+						if (rail == _buried_tracks.end() || rail->second.HasFacility() ||
 								rail->second.signal_programs[TrackdirToTrack(piece.direction)] != 0) { unknown = true; break; }
 					}
 					if (unknown) break;
 					AutoYieldTrack onward(v);
-					if (!onward.FollowFromUndergroundExit(exit, ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit))))) { unknown = true; break; }
+					const auto outward = GetExtraplanarPortalOutwardDir(exit);
+					if (outward == DiagDirection::Invalid || !onward.FollowFromUndergroundExit(exit, outward)) { unknown = true; break; }
 					for (Trackdir next : SetTrackdirBitIterator(onward.new_td_bits)) self(self, onward.new_tile, next, distance + length + 2);
 				}
 				visited[key] = 2;
@@ -1769,7 +1772,7 @@ OutletProof ComputeOutlet(const Area &area, const Train *v, TileIndex start = IN
 		const auto head = std::find_if(claim->second.route.begin() + claim->second.first, end, [head_tile, front](const auto &step) {
 			return step.MatchesPosition(head_tile, front->z_pos);
 		});
-		const auto exit = std::find_if(head, end, IsBuriedPortalExit);
+		const auto exit = FindExtraplanarSurfaceExit(claim->second.route, head, end);
 		if (exit == end) return {};
 		const auto distance = static_cast<uint>(exit - head + 1);
 		if (distance > probe_budget_remaining) return {};
@@ -2381,6 +2384,7 @@ bool StoppedQueueBehind(const Train *arrival, const Train *follower)
 	uint travelled = 0;
 	const auto contact = [&](TileIndex at, Trackdir direction) {
 		for (const Train *part : VehiclesOnTile<VehicleType::Train>(at)) {
+			if (IsTrainInUndergroundLayer(part)) continue;
 			if (part->Primary() == arrival->Primary() &&
 					(part->track & TrackToTrackBits(TrackdirToTrack(direction)))) return true;
 		}
@@ -3027,7 +3031,7 @@ void UpdateAutoYieldSlotSignals(const TraceRestrictSlot *slot)
 	auto area = areas.find({CompanyID{slot->owner}, id});
 	if (area == areas.end()) return;
 	for (const SignalReference &signal : area->second.signal_dependants) {
-		if (IsValidTile(signal.tile) && ((IsPlainRailTile(signal.tile) && HasSignalOnTrack(signal.tile, signal.track)) ||
+		if (IsValidTile(signal.tile) && (HasSignalOnTrack(signal.tile, signal.track) ||
 				(IsRailTunnelBridgeTile(signal.tile) && IsTunnelBridgeWithSignalSimulation(signal.tile) && IsTrackAcrossTunnelBridge(signal.tile, signal.track)))) {
 			AddTrackToSignalBuffer(signal.tile, signal.track, GetTileOwner(signal.tile));
 		}
@@ -3081,7 +3085,8 @@ static bool HasConnectedYieldMarkers(const Area &area)
 			});
 			if (found_all_needed()) return;
 			for (const auto &[mouth, length] : network.exits) {
-				const auto outward = ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(mouth)));
+				const auto outward = GetExtraplanarPortalOutwardDir(mouth);
+				if (outward == DiagDirection::Invalid) continue;
 				AutoYieldTrack follower(area.owner, topology_types);
 				if (!follower.FollowFromUndergroundExit(mouth, outward)) continue;
 				for (const Trackdir td : SetTrackdirBitIterator(follower.new_td_bits)) surface.emplace(follower.new_tile, td);
@@ -3180,7 +3185,7 @@ void UpdateAutoYieldAreas()
 		if (!IsValidTile(tile)) continue;
 		Trackdir td = TrackToTrackdir(track);
 		bool directional;
-		if (IsPlainRailTile(tile) && HasSignalOnTrack(tile, track)) {
+		if (HasSignalOnTrack(tile, track)) {
 			directional = HasSignalOnTrackdir(tile, td) != HasSignalOnTrackdir(tile, ReverseTrackdir(td));
 			if (!HasSignalOnTrackdir(tile, td)) td = ReverseTrackdir(td);
 		} else if (IsRailTunnelBridgeTile(tile) && IsTunnelBridgeWithSignalSimulation(tile) && IsTrackAcrossTunnelBridge(tile, track)) {
@@ -3578,6 +3583,7 @@ static bool ProvenOrphanLane(const Area &area, const Train *v, TraceRestrictRefI
 	auto body_on = [v](TileIndex tile, Trackdir td) {
 		const TrackBits track = TrackToTrackBits(TrackdirToTrack(td));
 		for (const Train *part : VehiclesOnTile<VehicleType::Train>(tile)) {
+			if (IsTrainInUndergroundLayer(part)) continue;
 			if (part->Primary() == v->Primary() && ((part->track & track) != TRACK_BIT_NONE || TracksOverlap(part->track | track))) return true;
 		}
 		return false;
@@ -4078,9 +4084,10 @@ static std::vector<VehicleID> BuriedYieldFollowers(const Area &area, const Train
 			continue;
 		}
 		const auto &claim = found->second;
-		const auto route = std::span(claim.route).subspan(claim.first);
-		const auto window = route.first(std::min(route.size(), MAX_ROUTE_NODES));
-		if (!BuriedYieldRoutesOverlap(shared, window, true)) {
+			const auto route = std::span(claim.route).subspan(claim.first);
+			const auto window = route.first(std::min(route.size(), MAX_ROUTE_NODES));
+			if (window.empty()) continue;
+			if (!BuriedYieldRoutesOverlap(shared, window, true)) {
 			if (!area.native || !IsBuriedPortalExit(window.back())) continue;
 			const auto booked = window.first(std::min(window.size(), claim.end - claim.first));
 			const auto front = BuriedYieldFront(fast, booked);

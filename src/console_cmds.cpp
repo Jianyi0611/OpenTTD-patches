@@ -94,6 +94,7 @@
 
 #include "table/strings.h"
 
+#include "pxp_relief.h"
 #include "safeguards.h"
 
 /* scriptfile handling */
@@ -775,6 +776,102 @@ static bool ConClearBuffer(std::span<std::string_view> argv)
 }
 
 
+/** Debug credentials are local console input, never RCON or admin commands. */
+static bool ConDebugLocalOnly()
+{
+	if (_redirect_console_to_client == ClientID::Invalid && _redirect_console_to_admin == AdminID::Invalid()) return true;
+	IConsolePrint(CC_ERROR, "Use the local console for debug authorization.");
+	return false;
+}
+
+static bool ConSettingsDebug(std::span<std::string_view> argv)
+{
+	if (argv.empty()) {
+		IConsolePrint(CC_HELP, "settings_debug <password|off>  Set the temporary debug password or revoke all access.");
+		return true;
+	}
+	if (argv.size() != 2 || argv[1].empty() || argv[1].size() > 128) return false;
+	if (ConDebugLocalOnly()) NetworkDebugConfigure(argv[1] == "off" ? std::string_view{} : argv[1]);
+	return true;
+}
+
+static bool ConDebugAccess(std::span<std::string_view> argv)
+{
+	if (argv.empty()) {
+		IConsolePrint(CC_HELP, "debug_access <password>  Request read-only debug access for this connection.");
+		return true;
+	}
+	if (argv.size() != 2 || argv[1].empty() || argv[1].size() > 128) return false;
+	if (ConDebugLocalOnly()) MyClient::RequestDebugAccess(argv[1]);
+	return true;
+}
+
+static bool ConDebugWindow(std::span<std::string_view> argv)
+{
+	if (argv.empty()) {
+		IConsolePrint(CC_HELP, "debug_window  Reopen the panel for this authorized connection.");
+		return true;
+	}
+	if (argv.size() != 1) return false;
+	if (ConDebugLocalOnly()) MyClient::ShowDebugWindow();
+	return true;
+}
+
+static bool ConDebugLogout(std::span<std::string_view> argv)
+{
+	if (argv.empty()) {
+		IConsolePrint(CC_HELP, "debug_logout  End this debug session without leaving the game.");
+		return true;
+	}
+	if (argv.size() != 1) return false;
+	if (ConDebugLocalOnly()) MyClient::DebugControl(DebugAccessControl::Logout);
+	return true;
+}
+
+static bool ConDebugStatus(std::span<std::string_view> argv)
+{
+	if (argv.empty()) {
+		IConsolePrint(CC_HELP, "debug_status  Check read-only debug authorization.");
+		return true;
+	}
+	if (argv.size() != 1) return false;
+	if (!ConDebugLocalOnly()) return true;
+	if (_network_server) {
+		NetworkDebugServerStatus(false);
+	} else {
+		MyClient::DebugControl(DebugAccessControl::Status);
+	}
+	return true;
+}
+
+static bool ConDebugClients(std::span<std::string_view> argv)
+{
+	if (argv.empty()) {
+		IConsolePrint(CC_HELP, "debug_clients  List authorized debug client IDs.");
+		return true;
+	}
+	if (argv.size() != 1) return false;
+	if (ConDebugLocalOnly()) NetworkDebugServerStatus(true);
+	return true;
+}
+
+static bool ConDebugKick(std::span<std::string_view> argv)
+{
+	if (argv.empty()) {
+		IConsolePrint(CC_HELP, "debug_kick <client-id>  Revoke debug access without disconnecting the player.");
+		return true;
+	}
+	if (argv.size() != 2) return false;
+	if (!ConDebugLocalOnly()) return true;
+	auto id = ParseType<ClientID>(argv[1]);
+	if (!id || !NetworkDebugRevoke(*id)) {
+		IConsolePrint(CC_ERROR, "No such authorized debug client.");
+	} else {
+		IConsolePrint(CC_INFO, "Debug access revoked for client #{}.", *id);
+	}
+	return true;
+}
+
 /**********************************
  * Network Core Console Commands
  **********************************/
@@ -1136,6 +1233,13 @@ static bool ConJoinCompany(std::span<std::string_view> argv)
 		/* Check we have a valid company id! */
 		if (!Company::IsValidID(*company_id)) {
 			IConsolePrint(CC_ERROR, "Company does not exist. Company-id must be between 1 and {}.", MAX_COMPANIES);
+			return true;
+		}
+
+		/* Date scripts can run under OWNER_NONE. Switching there would
+		 * invalidate the company restored at the end of the game tick. */
+		if (!IsLocalCompany()) {
+			IConsolePrint(CC_ERROR, GetString(STR_PXP_JOIN_OUTSIDE_LOCAL_CONTEXT));
 			return true;
 		}
 
@@ -5238,6 +5342,7 @@ void IConsoleStdLibRegister()
 	IConsole::CmdRegister("load_scenario",           ConLoadScenario);
 	IConsole::CmdRegister("load_heightmap",          ConLoadHeightmap);
 	IConsole::CmdRegister("rm",                      ConRemove);
+	IConsole::CmdRegister("pxp_relief",              RailRelief::Preview, ConHookNoNetwork);
 	IConsole::CmdRegister("save",                    ConSave);
 	IConsole::CmdRegister("saveconfig",              ConSaveConfig);
 	IConsole::CmdRegister("ls",                      ConListFiles);
@@ -5301,6 +5406,13 @@ void IConsoleStdLibRegister()
 	IConsole::CmdRegister("server_info",             ConServerInfo,       ConHookServerOnly);
 	IConsole::AliasRegister("info",                  "server_info");
 	IConsole::CmdRegister("reconnect",               ConNetworkReconnect, ConHookClientOnly);
+	IConsole::CmdRegister("settings_debug",          ConSettingsDebug,    ConHookServerOnly);
+	IConsole::CmdRegister("debug_window",            ConDebugWindow,        ConHookClientOnly);
+	IConsole::CmdRegister("debug_access",            ConDebugAccess,      ConHookClientOnly);
+	IConsole::CmdRegister("debug_status",            ConDebugStatus,      ConHookNeedNetwork);
+	IConsole::CmdRegister("debug_clients",           ConDebugClients,     ConHookServerOnly);
+	IConsole::CmdRegister("debug_kick",              ConDebugKick,        ConHookServerOnly);
+	IConsole::CmdRegister("debug_logout",            ConDebugLogout,      ConHookClientOnly);
 	IConsole::CmdRegister("rcon",                    ConRcon,             ConHookNeedNetwork);
 	IConsole::CmdRegister("settings_access",         ConSettingsAccess,   ConHookNeedNetwork);
 
